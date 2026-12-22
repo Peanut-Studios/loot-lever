@@ -581,6 +581,26 @@ input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius
 body.lite .panel { -webkit-backdrop-filter: none; backdrop-filter: none; --glass-a: rgba(62, 20, 114, .86); --glass-b: rgba(24, 6, 52, .93); }
 body.lite .rv-rays { animation: none; }
 body.lite .card-aura, body.lite .crate.can .crate-ico { animation: none; }
+/* still slow on the lite page (software WebGL): the liquid backdrop gives way to a painted one in the same colours */
+body.still #bg { display: none; }
+body.still {
+  background:
+    radial-gradient(ellipse at 50% 50%, rgba(8, 2, 20, 0) 35%, rgba(8, 2, 20, .6) 100%),
+    radial-gradient(circle at 55% 25%, rgba(13, 143, 184, .22), rgba(13, 143, 184, 0) 40%),
+    radial-gradient(circle at 70% 60%, rgba(158, 15, 120, .5), rgba(158, 15, 120, 0) 60%),
+    radial-gradient(circle at 30% 35%, rgba(77, 23, 163, .55), rgba(77, 23, 163, 0) 70%),
+    #12052b;
+  background-attachment: fixed;
+}
+body.still.melt {
+  background:
+    radial-gradient(ellipse at 50% 50%, rgba(8, 2, 20, 0) 35%, rgba(8, 2, 20, .6) 100%),
+    radial-gradient(circle at 55% 25%, rgba(255, 200, 60, .22), rgba(255, 200, 60, 0) 40%),
+    radial-gradient(circle at 70% 60%, rgba(255, 115, 13, .5), rgba(255, 115, 13, 0) 60%),
+    radial-gradient(circle at 30% 35%, rgba(204, 23, 8, .55), rgba(204, 23, 8, 0) 70%),
+    #280308;
+  background-attachment: fixed;
+}
 
 /* ---------------------------------------------------------------- narrow windows: stack the side columns under the stage */
 @media (max-width: 1000px) {

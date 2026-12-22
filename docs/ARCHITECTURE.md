@@ -84,11 +84,11 @@ export class Backdrop {
   constructor(canvas)            // a fixed canvas behind the whole page (#bg)
   resize(cssW, cssH)
   setMood(mood, strength = 1)    // 'calm' | 'win' | 'big' | 'melt'
-  setStill(on)                   // slow machines: redraw only when the mood clearly changes
+  setStill(on)                   // slow machines: stop drawing (style.css hides the canvas under body.still)
   update(dt); draw()
 }
 ```
-A slow psychedelic liquid swirl. Rendered small (about 1/5 size) and scaled up by CSS, so it costs almost nothing with a GPU. With software WebGL one frame can take a few tenths of a second (measured on the build machine), so `main.js` switches it to still when the lite page still drags. Falls back to a drifting 2D gradient when WebGL is missing.
+A slow psychedelic liquid swirl. Rendered small (about 1/5 size) and scaled up by CSS, so it costs almost nothing with a GPU. With software WebGL one frame can take a few tenths of a second (measured on the build machine), so when the lite page still drags `main.js` stops it and sets `body.still`: `style.css` hides the canvas and paints a still backdrop in the same colours (red in a meltdown). Leaving the canvas on the page without redrawing it made screenshots hang on the build machine, so it has to be hidden. Falls back to a drifting 2D gradient when WebGL is missing.
 
 ## `audio.js`
 ```js
@@ -134,4 +134,4 @@ Game time waits for PLAY: the frame loop does not `step` behind the title. Event
 - `[data-set="popups"][data-val="all|rare|legend|mythic"]` in the settings modal.
 - `[data-act="loot"]`, `[data-act="stats"]`, `[data-act="settings"]`, `[data-act="pays"]` open those modals.
 - `#coins` shows the coins, `#rate` the coins per second, `#lootCount` like `12/78`.
-- `window.__pw = { game (getter), settings, scene, ui, audio, saver, pace, advance(sec), save(), act(botAction) }`. `act` runs a bot action through the same code paths as a click. `advance(0)` sends out the events a click left waiting and refreshes the page without waiting for a frame. `pace` is the frame loop's own measure: `ms` between frames, `work` (script ms in a frame), `lite` (frames dragged for about two seconds, so `body.lite` is on) and `still` (the lite page still dragged, so `backdrop.setStill(true)`: the backdrop is only redrawn when the mood clearly changes).
+- `window.__pw = { game (getter), settings, scene, ui, audio, saver, pace, advance(sec), save(), act(botAction) }`. `act` runs a bot action through the same code paths as a click. `advance(0)` sends out the events a click left waiting and refreshes the page without waiting for a frame. `pace` is the frame loop's own measure: `ms` between frames, `work` (script ms in a frame), `lite` (frames dragged for about two seconds, so `body.lite` is on) and `still` (the lite page still dragged, so `backdrop.setStill(true)` and `body.still`: a painted backdrop replaces the liquid one).
