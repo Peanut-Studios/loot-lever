@@ -4,57 +4,81 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Loot Lever</title>
-<link rel="icon" href="assets/sprites/ic_moneyface.png">
+<link rel="icon" href="assets/sprites/ic_claw.png">
 <link rel="preload" href="assets/fonts/LuckiestGuy-Regular.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="assets/fonts/Rubik-Variable.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<canvas id="bg" aria-hidden="true"></canvas>
 <div id="root">
   <div id="app">
     <header class="topbar panel">
       <div class="brand"><span class="chrome" data-t="LOOT LEVER"><span>LOOT LEVER</span></span></div>
       <div class="chip chip-coins" id="chipCoins" data-tip="@coins"><img class="spr" src="assets/sprites/ic_coin.png" alt="coins"><b id="coins">0</b></div>
-      <div class="chip chip-rate" data-tip="@rate"><img class="spr" src="assets/sprites/ic_chart.png" alt=""><b id="rate">0</b><small>/sec</small></div>
-      <button class="chip chip-loot" data-act="loot" data-tip="@lootchip"><img class="spr" src="assets/sprites/ic_backpack.png" alt=""><span class="chip-lbl">LOOT</span><b id="lootCount">0/78</b></button>
+      <div class="chip chip-rate" data-tip="@rate"><img class="spr" src="assets/sprites/ic_chart.png" alt=""><b id="rate">0</b><small>/ SEC</small></div>
       <span class="grow"></span>
       <nav class="nav">
+        <button class="chip chip-loot" id="chipLoot" data-act="loot" data-tip="@lootchip"><img class="spr" src="assets/sprites/ic_teddy.png" alt=""><span class="chip-lbl">PRIZES</span><b id="lootCount">0/72</b></button>
         <button class="jelly violet nav-btn" data-act="stats"><img class="spr" src="assets/sprites/ic_trophy.png" alt=""><span>STATS</span></button>
-        <button class="jelly cyan nav-btn" data-act="pays"><img class="spr" src="assets/sprites/ic_star.png" alt=""><span>PAYS</span></button>
+        <button class="jelly cyan nav-btn" data-act="odds"><img class="spr" src="assets/sprites/ic_star.png" alt=""><span>ODDS</span></button>
         <button class="jelly violet nav-btn ico" data-act="settings" data-tip="Settings and save codes" aria-label="Settings"><img class="spr" src="assets/sprites/ic_gear.png" alt=""></button>
         <button class="jelly violet nav-btn ico" data-act="mute" id="btnMute" data-tip="Sound on / off" aria-label="Sound"><img class="spr" id="muteIco" src="assets/sprites/ic_sound.png" alt=""></button>
       </nav>
     </header>
     <main class="layout">
-      <section class="panel col col-up">
-        <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_sparkles.png" alt=""><span class="chrome" data-t="UPGRADES"><span>UPGRADES</span></span></h2>
-        <div class="scroll" id="upgrades"></div>
-      </section>
-      <section class="col-mid">
-        <div class="panel stage" id="stage"><canvas id="scene"></canvas></div>
-        <div class="panel controls">
-          <div class="info-row">
-            <span class="machine" id="machine" data-tip="@machine"><b id="machineName">RUSTY BANDIT</b><span id="machineWays"></span></span>
-            <span class="lastwin" id="lastWin"><span class="lw-lbl" id="lastWinLbl">LAST WIN</span><b id="lastWinVal">0</b></span>
-          </div>
-          <div class="ctl-row">
-            <div class="betbox" data-tip="@bet">
-              <span class="bet-lbl">BET</span>
-              <button class="jelly cyan round" data-act="bet-down" aria-label="Lower the bet">&minus;</button>
-              <b id="betValue">1</b>
-              <button class="jelly cyan round" data-act="bet-up" aria-label="Raise the bet">+</button>
-              <button class="jelly gold betmax" data-act="bet-max">MAX</button>
+      <section class="col col-left">
+        <div class="panel pane-machines">
+          <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_claw.png" alt=""><span class="chrome" data-t="MACHINES"><span>MACHINES</span></span></h2>
+          <div class="machines" id="machines"></div>
+        </div>
+        <div class="panel pane-crate" id="cratePane">
+          <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_crate.png" alt=""><span class="chrome" data-t="CRATES"><span>CRATES</span></span><span class="crate-of" id="crateOf"></span></h2>
+          <div class="crate-body">
+            <p class="crate-pitch" id="cratePitch">One crate tips <b>5 mystery prizes</b> into this machine. The only way to epics and better.</p>
+            <div class="crate-buy" id="crateBuy">
+              <button class="jelly pink cbuy" data-crate="1"><span class="cb-n">BUY 1</span><span class="cb-p"><img class="spr coin" src="assets/sprites/ic_coin.png" alt="coins"><b></b></span></button>
+              <button class="jelly gold cbuy" data-crate="3" hidden><span class="cb-n">BUY 3</span><span class="cb-p"><img class="spr coin" src="assets/sprites/ic_coin.png" alt="coins"><b></b></span></button>
             </div>
-            <button class="spin" data-act="spin" id="btnSpin"><span class="spin-word" id="spinWord">SPIN</span><span class="spin-sub" id="spinSub">BET 1</span></button>
-            <button class="jelly lime auto" data-act="auto" id="btnAuto" hidden data-tip="The lever pulls itself. Click to switch it on or off."><i class="led"></i><span>AUTO</span></button>
+            <p class="crate-why" id="crateWhy"></p>
+            <div class="crate-fill" data-tip="@fill"><span>IN THE MACHINE</span><i class="bar"><i id="fillBar"></i></i><b id="fillNum">0/34</b></div>
+            <h3 class="mini-h">ODDS OF ONE CRATE PRIZE</h3>
+            <div class="odds-chips" id="oddsChips" data-tip="@pity"></div>
           </div>
         </div>
       </section>
-      <section class="panel col col-crates">
-        <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_party.png" alt=""><span class="chrome" data-t="CRATES"><span>CRATES</span></span></h2>
-        <div class="scroll" id="crates"></div>
-        <div class="feed" id="feed"><span class="feed-lbl">LATEST<br>DROPS</span><div class="feed-list" id="feedList"></div></div>
+      <section class="panel stage" id="stage">
+        <canvas id="scene"></canvas>
+        <div class="hud" id="hud">
+          <div class="hud-top">
+            <div class="fever" id="fever" data-tip="@fever">
+              <img class="spr" src="assets/sprites/up_fever.png" alt="">
+              <span class="fever-word" id="feverWord">FEVER</span>
+              <span class="fever-track"><i id="feverFill"></i></span>
+              <b id="feverNum">0%</b>
+            </div>
+            <div class="howto" id="howto"></div>
+            <button class="jelly violet hud-btn" data-act="view" data-tip="Camera: through the glass or from above. Key: C" aria-label="Camera"><img class="spr" src="assets/sprites/ic_camera.png" alt=""></button>
+          </div>
+          <div class="hud-bot">
+            <div class="under none" id="under">
+              <div class="under-pic"><img id="underPic" src="assets/sprites/ic_claw.png" alt="" draggable="false"></div>
+              <div class="under-txt">
+                <span class="under-lbl" id="underLbl">UNDER THE CLAW</span>
+                <b id="underName">NOTHING THERE</b>
+                <span class="under-pay"><img class="spr coin" src="assets/sprites/ic_coin.png" alt="pays"><em id="underPay">0</em></span>
+              </div>
+              <span class="hold" id="underHold" data-tip="@hold"></span>
+            </div>
+            <span class="grow"></span>
+            <button class="jelly auto" data-act="auto" id="btnAuto" hidden data-tip="AUTO CLAW plays by itself. Touch the stick and it waits for you."><i class="led"></i><span>AUTO</span></button>
+            <button class="drop" data-act="drop" id="btnDrop"><span class="drop-word">DROP</span><span class="drop-sub">SPACE</span></button>
+          </div>
+          <div class="pops" id="pops"></div>
+        </div>
+      </section>
+      <section class="panel col col-up">
+        <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_sparkles.png" alt=""><span class="chrome" data-t="UPGRADES"><span>UPGRADES</span></span></h2>
+        <div class="scroll" id="upgrades"></div>
       </section>
     </main>
   </div>

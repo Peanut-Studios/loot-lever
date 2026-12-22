@@ -1,13 +1,14 @@
-// The crate reveal (#reveal): one crate shakes, bursts and a card flips in; 10 or 100 pop in as a grid.
-// A click skips the animation, the next one closes it. The game keeps running behind it.
-import { CRATES, RARITY_BY_ID, fmt } from './data.js';
-import { $, sprite, chrome, coin } from './ui_dom.js';
-import { bigCard, dropCard, RANK } from './ui_cards.js';
+// The new-prize reveal (#reveal): a big card with a burst sized to the rarity. Several new prizes at once
+// queue up. A click anywhere shows the next one or closes it. The game keeps running behind it.
+import { RARITY_BY_ID, RANK } from './data.js';
+import { $, pop, chrome } from './ui_dom.js';
+import { bigCard } from './ui_cards.js';
 
-const SHAKE_MS = 760;
-const BANNER = { L: 'LEGENDARY!', M: 'MYTHIC!!!' };
+const BANNER = { C: 'NEW PRIZE!', U: 'NEW PRIZE!', R: 'RARE!', E: 'EPIC!', L: 'LEGENDARY!', M: 'MYTHIC!!!' };
+const SPARKS = { C: 10, U: 12, R: 16, E: 20, L: 28, M: 36 };
+const GUARD_MS = 260; // a click this soon after a card showed was meant for the one before
 
-const sparks = (n) => Array.from({ length: n }, (_, i) => `<i style="--a:${Math.round((360 / n) * i + (i % 2) * 9)}deg;--d:${90 + ((i * 37) % 70)}px;--k:${i % 3}"></i>`).join('');
+const sparks = (n) => Array.from({ length: n }, (_, i) => `<i style="--a:${Math.round((360 / n) * i + (i % 2) * 9)}deg;--d:${110 + ((i * 37) % 90)}px"></i>`).join('');
 
 export class Reveal {
   constructor({ audio, onClose }) {
@@ -15,84 +16,72 @@ export class Reveal {
     this.audio = audio;
     this.onClose = onClose;
     this.isOpen = false;
-    this.done = true; // the animation reached the card
-    this.timer = 0;
-    this.pops = [];
-    this.sting = null;
+    this.queue = []; // [won event, game]
+    this.shownAt = 0;
+    // legendary and mythic cards tilt and shine after the pointer
+    this.el.addEventListener('pointermove', (ev) => {
+      const card = this.el.querySelector('.card.foil');
+      if (!card) return;
+      const r = card.getBoundingClientRect();
+      const x = Math.max(-1, Math.min(1, ((ev.clientX - r.left) / r.width) * 2 - 1));
+      const y = Math.max(-1, Math.min(1, ((ev.clientY - r.top) / r.height) * 2 - 1));
+      card.style.setProperty('--px', x.toFixed(2));
+      card.style.setProperty('--py', y.toFixed(2));
+    });
   }
 
-  // Shows the drops of one `crate` event.
-  show(ev, g) {
-    this.quiet();
-    const crate = CRATES[ev.tier];
-    const order = ev.drops.slice().sort((a, b) => RANK[a.rarity] - RANK[b.rarity] || (a.isNew ? 1 : 0) - (b.isNew ? 1 : 0));
-    const best = order[order.length - 1];
-    const rar = RARITY_BY_ID[best.rarity];
+  // Adds a new prize. It shows at once, or after the ones before it (`hold`: not yet, a modal is open).
+  push(ev, g, hold = false) {
+    this.queue.push([ev, g]);
+    // the best first: a mythic never waits behind a rare
+    this.queue.sort((a, b) => RANK[b[0].rarity] - RANK[a[0].rarity]);
+    if (!this.isOpen && !hold) this.next();
+  }
+  get waiting() { return this.queue.length; }
+
+  next() {
+    const item = this.queue.shift();
+    if (!item) return false;
+    const [ev, g] = item;
+    const rar = RARITY_BY_ID[ev.rarity];
     const el = this.el;
     el.style.setProperty('--rc', rar.color);
-    const banner = BANNER[best.rarity] ? `<div class="rv-banner">${chrome(BANNER[best.rarity], best.rarity === 'M' ? 'rainbow' : 'gold')}</div>` : '';
-    let wait = SHAKE_MS;
-    if (ev.n === 1) {
-      el.className = `on single r-${best.rarity}`;
-      el.innerHTML = '<div class="rv-rays"></div>'
-        + `<div class="rv-box">${banner}`
-        + `<div class="rv-crate">${sprite(`crate_${crate.id}`)}</div>`
-        + `<div class="rv-burst">${sparks(18)}</div>`
-        + `<div class="rv-card">${bigCard(g, best)}</div></div>`
-        + '<button class="rv-close" data-act="close">CLICK TO CONTINUE</button>';
-    } else {
-      const gap = ev.n > 10 ? 11 : 60;
-      wait = gap * ev.n + 200;
-      const nNew = ev.drops.filter((d) => d.isNew).length;
-      const nUp = ev.drops.filter((d) => d.levelUp).length;
-      const nTwin = ev.drops.filter((d) => d.twin).length;
-      const sum = [nNew ? `<b class="new">${nNew} NEW</b>` : '', nUp ? `<b class="lvup">${nUp} LEVEL ${nUp === 1 ? 'UP' : 'UPS'}</b>` : '', nTwin ? `<b>${nTwin} ${nTwin === 1 ? 'TWIN' : 'TWINS'}</b>` : '']
-        .filter(Boolean).join('<i>·</i>') || '<b>ALL COPIES</b><i>·</i>levels are filling up';
-      el.className = `on multi n${ev.n} r-${best.rarity}`;
-      el.innerHTML = '<div class="rv-rays"></div>'
-        + `<div class="rv-box"><div class="rv-title">${chrome(`${ev.n} x ${crate.name}`, 'gold')}</div>`
-        + `<div class="rv-row"><div class="rv-card"><span class="rv-best">BEST DROP</span>${banner}${bigCard(g, best)}</div>`
-        + `<div class="rv-grid" style="--gap:${gap}ms">${order.map((d, i) => dropCard(d, `style="--i:${i}"`)).join('')}</div></div>`
-        + `<div class="rv-sum">${sum}<i>·</i><span>${coin}${fmt(ev.price)}</span></div></div>`
-        + '<button class="rv-close" data-act="close">CLICK TO CONTINUE</button>';
-    }
+    el.className = `on r-${ev.rarity}`;
+    el.innerHTML = '<div class="rv-rays"></div><div class="rv-ring"></div>'
+      + '<div class="rv-box">'
+      + `<div class="rv-banner">${chrome(BANNER[ev.rarity], ev.rarity === 'M' ? 'rainbow' : ev.rarity === 'L' ? '' : 'silver')}</div>`
+      + `<div class="rv-burst">${sparks(SPARKS[ev.rarity])}</div>`
+      + `<div class="rv-card">${bigCard(g, ev)}</div></div>`
+      + `<div class="rv-foot">${this.queue.length ? `<span class="rv-more">${this.queue.length} MORE NEW ${this.queue.length === 1 ? 'PRIZE' : 'PRIZES'}</span>` : ''}`
+      + `<button class="rv-close" data-act="close">${this.queue.length ? 'NEXT' : 'CLICK TO CONTINUE'}</button></div>`;
+    pop(el, 'in');
     this.isOpen = true;
-    this.done = false;
-    this.sting = [best.rarity, ev.drops.some((d) => d.isNew)];
-    this.timer = setTimeout(() => this.land(), wait);
-    // a bulk opening pops like popcorn: one small sound for every few cards
-    if (ev.n > 1) {
-      const every = ev.n > 10 ? 7 : 1;
-      const gap = ev.n > 10 ? 11 : 60;
-      for (let i = 0; i < order.length - 1; i += every) this.pops.push(setTimeout(() => this.audio.reveal(RANK[order[i].rarity] > RANK.U ? 'U' : order[i].rarity, false), 120 + i * gap));
-    }
-  }
-  quiet() { for (const t of this.pops) clearTimeout(t); this.pops = []; clearTimeout(this.timer); }
-
-  // The card shows: the moment of the stinger.
-  land() {
-    if (!this.isOpen || this.done) return;
-    this.quiet();
-    this.done = true;
-    this.el.classList.add('opened');
-    if (this.sting) this.audio.reveal(this.sting[0], this.sting[1]);
+    this.shownAt = performance.now();
+    this.audio.reveal(ev.rarity, true);
+    return true;
   }
 
-  // A click anywhere: skip to the card first, then close.
-  tap() {
+  // A click on the backdrop or a key: the next card, or close. `sure`: the close button itself.
+  tap(sure = false) {
     if (!this.isOpen) return false;
-    if (!this.done) { this.el.classList.add('skip'); this.land(); return true; }
+    if (!sure && performance.now() - this.shownAt < GUARD_MS) return true;
+    if (this.next()) return true;
     return this.close();
   }
 
   close() {
     if (!this.isOpen) return false;
-    this.quiet();
     this.isOpen = false;
-    this.done = true;
     this.el.className = '';
     this.el.innerHTML = '';
     if (this.onClose) this.onClose();
     return true;
+  }
+  // Drops everything (a new game was loaded).
+  clear() {
+    this.queue = [];
+    this.isOpen = false;
+    this.el.className = '';
+    this.el.innerHTML = '';
   }
 }
