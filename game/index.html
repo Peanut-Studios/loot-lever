@@ -3,44 +3,66 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Slime Smack</title>
-<link rel="icon" href="assets/sprites/slime.png">
+<title>Loot Lever</title>
+<link rel="icon" href="assets/sprites/ic_moneyface.png">
+<link rel="preload" href="assets/fonts/LuckiestGuy-Regular.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="assets/fonts/Rubik-Variable.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<!-- SAMPLE GAME "Slime Smack". Keep the frame (top bar, stage, side panel, modal, tip, toasts); replace the rest. -->
-<div id="app">
-  <header class="topbar">
-    <div class="brand"><img src="assets/sprites/slime.png" alt="" class="px brand-ico"><span>SLIME<br>SMACK</span></div>
-    <div class="chips">
-      <div class="chip gold" data-tip="Slimes smacked."><img src="assets/sprites/coin.png" class="px" alt=""><b id="score">0</b></div>
-      <div class="chip hearts" data-tip="A wrong lane or an escape costs a heart."><span id="hearts"></span></div>
-      <div class="chip"><span class="lbl">BEST</span><b id="best">0</b></div>
-    </div>
-  </header>
-  <main class="layout">
-    <section class="col-left">
-      <div class="panel stage-panel">
-        <div class="stage-wrap" id="stageWrap">
-          <canvas id="scene" width="320" height="180"></canvas>
-          <div class="banner" id="banner"></div>
-          <div class="floaters" id="floaters"></div>
+<canvas id="bg" aria-hidden="true"></canvas>
+<div id="root">
+  <div id="app">
+    <header class="topbar panel">
+      <div class="brand"><span class="chrome" data-t="LOOT LEVER"><span>LOOT LEVER</span></span></div>
+      <div class="chip chip-coins" id="chipCoins" data-tip="@coins"><img class="spr" src="assets/sprites/ic_coin.png" alt="coins"><b id="coins">0</b></div>
+      <div class="chip chip-rate" data-tip="@rate"><img class="spr" src="assets/sprites/ic_chart.png" alt=""><b id="rate">0</b><small>/sec</small></div>
+      <button class="chip chip-loot" data-act="loot" data-tip="@lootchip"><img class="spr" src="assets/sprites/ic_backpack.png" alt=""><span class="chip-lbl">LOOT</span><b id="lootCount">0/78</b></button>
+      <span class="grow"></span>
+      <nav class="nav">
+        <button class="jelly violet nav-btn" data-act="stats"><img class="spr" src="assets/sprites/ic_trophy.png" alt=""><span>STATS</span></button>
+        <button class="jelly cyan nav-btn" data-act="pays"><img class="spr" src="assets/sprites/ic_star.png" alt=""><span>PAYS</span></button>
+        <button class="jelly violet nav-btn ico" data-act="settings" data-tip="Settings and save codes" aria-label="Settings"><img class="spr" src="assets/sprites/ic_gear.png" alt=""></button>
+        <button class="jelly violet nav-btn ico" data-act="mute" id="btnMute" data-tip="Sound on / off" aria-label="Sound"><img class="spr" id="muteIco" src="assets/sprites/ic_sound.png" alt=""></button>
+      </nav>
+    </header>
+    <main class="layout">
+      <section class="panel col col-up">
+        <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_sparkles.png" alt=""><span class="chrome" data-t="UPGRADES"><span>UPGRADES</span></span></h2>
+        <div class="scroll" id="upgrades"></div>
+      </section>
+      <section class="col-mid">
+        <div class="panel stage" id="stage"><canvas id="scene"></canvas></div>
+        <div class="panel controls">
+          <div class="info-row">
+            <span class="machine" id="machine" data-tip="@machine"><b id="machineName">RUSTY BANDIT</b><span id="machineWays"></span></span>
+            <span class="lastwin" id="lastWin"><span class="lw-lbl" id="lastWinLbl">LAST WIN</span><b id="lastWinVal">0</b></span>
+          </div>
+          <div class="ctl-row">
+            <div class="betbox" data-tip="@bet">
+              <span class="bet-lbl">BET</span>
+              <button class="jelly cyan round" data-act="bet-down" aria-label="Lower the bet">&minus;</button>
+              <b id="betValue">1</b>
+              <button class="jelly cyan round" data-act="bet-up" aria-label="Raise the bet">+</button>
+              <button class="jelly gold betmax" data-act="bet-max">MAX</button>
+            </div>
+            <button class="spin" data-act="spin" id="btnSpin"><span class="spin-word" id="spinWord">SPIN</span><span class="spin-sub" id="spinSub">BET 1</span></button>
+            <button class="jelly lime auto" data-act="auto" id="btnAuto" hidden data-tip="The lever pulls itself. Click to switch it on or off."><i class="led"></i><span>AUTO</span></button>
+          </div>
         </div>
-      </div>
-      <div class="panel"><div class="lanes" id="lanes"></div></div>
-    </section>
-    <section class="col-right">
-      <div class="panel side">
-        <div class="panel-h"><span>HOW TO PLAY</span></div>
-        <p>A slime pops out of a hole. <em>Smack its lane</em> before it escapes.</p>
-        <p>Keys <em>1-5</em> or click. Wrong lane or an escape costs a heart. It gets faster.</p>
-      </div>
-    </section>
-  </main>
+      </section>
+      <section class="panel col col-crates">
+        <h2 class="panel-h"><img class="spr" src="assets/sprites/ic_party.png" alt=""><span class="chrome" data-t="CRATES"><span>CRATES</span></span></h2>
+        <div class="scroll" id="crates"></div>
+        <div class="feed" id="feed"><span class="feed-lbl">LATEST<br>DROPS</span><div class="feed-list" id="feedList"></div></div>
+      </section>
+    </main>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+  <div id="reveal"></div>
+  <div id="modal"><div class="modal-card panel" id="modalCard"></div></div>
+  <div id="tip" role="tooltip"></div>
 </div>
-<div class="modal" id="modal"><div class="modal-card" id="modalCard"></div></div>
-<div class="tip" id="tip"></div>
-<div class="toasts" id="toasts"></div>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>

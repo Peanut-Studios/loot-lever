@@ -1,132 +1,272 @@
-// Wires the rules (logic.js), the canvas (scene.js) and the page together.
-import { RULES } from './data.js';
+// Loot Lever wiring: the frame loop, input, saving and window.__pw. The only module that knows all the others.
+// docs/ARCHITECTURE.md ("The frame") is the contract.
+import { SYMBOLS, WILD, FIRE } from './data.js';
 import { Game } from './logic.js';
-import { Scene, loadSprites, W, H } from './scene.js';
+import { Saver, exportCode, importCode } from './save.js';
+import { Scene, loadSprites } from './scene.js';
+import { Backdrop } from './backdrop.js';
+import { audio } from './audio.js';
+import { UI } from './ui.js';
+
+const params = new URLSearchParams(location.search);
+const FRESH = params.get('fresh') === '1';
+const MANUAL = params.get('manual') === '1';
+const seed = params.has('seed') ? Number(params.get('seed')) || 1 : undefined;
+const SAVE_EVERY = 5; // seconds
+const AWAY_MIN = 60; // seconds away before the machine pays for them
 
 const $ = (id) => document.getElementById(id);
-const STEP = 1 / 60;
-const params = new URLSearchParams(location.search);
-const BEST_KEY = 'slime-smack.best'; // SAMPLE: rename per game
+const root = $('root');
+const stage = $('stage');
+const canvas = $('scene');
 
-const state = { phase: 'title', game: new Game(1) }; // title | play | over
-
-const bestScore = () => Number(localStorage.getItem(BEST_KEY) || 0);
-
-function render() {
-  const g = state.game;
-  $('score').textContent = `${g.score}`;
-  $('best').textContent = `${bestScore()}`;
-  let h = '';
-  for (let i = 0; i < RULES.hearts; i++) h += `<img src="assets/sprites/heart.png" class="px ${i < g.hearts ? '' : 'gone'}" alt="">`;
-  $('hearts').innerHTML = h;
+// ---------------------------------------------------------------- load
+const settings = { volume: 0.7, music: true, muted: false, popups: 'all', notices: true };
+function takeSettings(s) {
+  if (!s || typeof s !== 'object') return;
+  if (Number.isFinite(s.volume)) settings.volume = Math.max(0, Math.min(1, s.volume));
+  for (const k of ['music', 'muted', 'notices']) if (typeof s[k] === 'boolean') settings[k] = s[k];
+  if (['all', 'rare', 'legend', 'mythic'].includes(s.popups)) settings.popups = s.popups;
+}
+function applySound() {
+  audio.setVolume(settings.volume);
+  audio.setMusic(settings.music);
+  audio.setMuted(settings.muted);
 }
 
-function modal(html) { $('modalCard').innerHTML = html; $('modal').classList.add('on'); }
-function closeModal() { $('modal').classList.remove('on'); }
-function banner(text, kind = '') {
-  const el = $('banner');
-  el.className = `banner ${kind}`;
-  el.textContent = text;
-  void el.offsetWidth;
-  el.classList.add('show');
-}
+const saver = new Saver({ enabled: !FRESH });
+const rec = await saver.load(seed);
+let game = rec ? rec.game : new Game(seed);
+let savedAt = rec ? rec.savedAt : 0; // when the loaded game was last saved (for the away pay)
+if (rec) takeSettings(rec.settings);
+if (params.get('mute') === '1') settings.muted = true;
 
-function start() {
-  const seed = params.has('seed') ? Number(params.get('seed')) : Math.floor(Math.random() * 1e9);
-  state.game = new Game(seed);
-  state.phase = 'play';
-  closeModal();
-  banner('GO!');
-  render();
-}
+const [sprites] = await Promise.all([
+  loadSprites([...SYMBOLS, WILD, FIRE].map((s) => s.id)),
+  document.fonts.load('20px "Luckiest Guy"').catch(() => {}),
+  document.fonts.load('14px "Rubik"').catch(() => {}),
+]);
 
-function smack(lane) {
-  if (state.phase !== 'play') return;
-  const hit = state.game.smack(lane);
-  scene.handle(state.game.events);
-  const btn = document.querySelector(`[data-lane="${lane}"]`);
-  btn.classList.add(hit ? 'flash' : 'miss');
-  setTimeout(() => btn.classList.remove('flash', 'miss'), 120);
-  render();
-  checkOver();
-}
+const scene = new Scene(canvas, sprites);
+const backdrop = new Backdrop($('bg'));
+let started = false; // the title is up until PLAY: game time waits for it
+let saveClock = 0;
 
-function checkOver() {
-  const g = state.game;
-  if (!g.over || state.phase !== 'play') return;
-  state.phase = 'over';
-  const newBest = g.score > bestScore();
-  if (newBest) localStorage.setItem(BEST_KEY, String(g.score));
-  banner('GAME OVER', 'lose');
-  setTimeout(() => modal(`<h1>GAME OVER</h1><p>You smacked <b>${g.score}</b> slimes${newBest ? ' — new best!' : '.'}</p>
-    <button class="btn gold fight" data-act="start">PLAY AGAIN</button>`), 900);
-  render();
+function save() { saver.save(game, settings); saveClock = 0; }
+
+// ---------------------------------------------------------------- actions (what a click does)
+const actions = {
+  spin() {
+    const ok = game.pull();
+    if (ok) { scene.pressLever(); audio.ui('lever'); }
+    return ok;
+  },
+  toggleAuto() {
+    if (!game.up.auto) return false;
+    const on = game.toggleAuto();
+    audio.ui('click');
+    return on;
+  },
+  bet(delta) {
+    const before = game.betIx;
+    const ok = game.setBet(before + delta) !== before;
+    audio.ui(ok ? 'bet' : 'deny');
+    return ok;
+  },
+  betMax() {
+    const before = game.betIx;
+    const ok = game.setBet(game.up.limit) !== before;
+    audio.ui(ok ? 'bet' : 'deny');
+    return ok;
+  },
+  buy(id) {
+    const ok = game.buyUpgrade(id);
+    audio.ui(ok ? 'buy' : 'deny');
+    return ok;
+  },
+  crate(t, n = 1) {
+    const ok = !!game.openCrates(t, n);
+    if (!ok) audio.ui('deny'); // a bought crate makes its own sound (audio.handle)
+    return ok;
+  },
+  setSetting(key, value) {
+    takeSettings({ [key]: value });
+    applySound();
+    if (started) save();
+  },
+  exportSave() { return exportCode(game, settings); },
+  importSave(code) {
+    const got = importCode(code, seed);
+    if (!got) return false;
+    game = got.game;
+    takeSettings(got.settings);
+    applySound();
+    scene.sync(game);
+    ui.setGame(game);
+    save();
+    return true;
+  },
+  reset() {
+    saver.wipe();
+    game = new Game(seed);
+    savedAt = 0;
+    started = false;
+    scene.sync(game);
+    ui.setGame(game);
+    ui.showTitle();
+  },
+};
+
+const ui = new UI({ game, actions, settings, sprites, audio });
+applySound();
+
+// ---------------------------------------------------------------- layout
+// The page is designed for 1280x720 (the itch.io embed). Bigger windows scale the whole page up;
+// narrow ones stack the columns (style.css) and scroll.
+function layout() {
+  const w = window.innerWidth; const h = window.innerHeight;
+  const s = w > 1000 ? Math.max(1, Math.min(w / 1280, h / 720, 2.5)) : 1;
+  document.documentElement.style.setProperty('--s', s.toFixed(4));
+  root.classList.toggle('scaled', s > 1.001);
+  backdrop.resize(w, h);
+  const cw = stage.clientWidth; const ch = stage.clientHeight;
+  if (cw > 0 && ch > 0) scene.resize(cw, ch, (window.devicePixelRatio || 1) * (s > 1.001 ? s : 1));
+}
+const pageScale = () => root.getBoundingClientRect().width / root.offsetWidth || 1;
+window.addEventListener('resize', layout);
+new ResizeObserver(layout).observe(stage);
+
+// ---------------------------------------------------------------- the frame
+function deliver(events) {
+  scene.handle(events, game);
+  audio.handle(events, game);
+  ui.handle(events, game);
+  if (started && events.some((e) => e.type === 'crate' || e.type === 'upgrade')) save();
 }
 
 let last = performance.now();
-let acc = 0;
+let mood = '';
+// Frames that drag (no GPU): style.css drops the glass blur and the big effects under body.lite.
+const pace = { seen: 0, slow: 0, lite: false };
+function watchPace(real) {
+  if (pace.lite || real > 0.25) return; // a pause (hidden tab) is not a slow frame
+  pace.seen++;
+  if (real > 0.03) pace.slow++;
+  if (pace.seen < 45) return;
+  if (pace.slow > 30) { pace.lite = true; document.body.classList.add('lite'); }
+  pace.seen = 0; pace.slow = 0;
+}
 function frame(now) {
-  const dt = Math.min(0.1, (now - last) / 1000);
+  watchPace((now - last) / 1000);
+  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
   last = now;
-  if (state.phase === 'play') {
-    acc += dt;
-    while (acc >= STEP) {
-      acc -= STEP;
-      state.game.step(STEP);
-      scene.handle(state.game.events);
-      if (state.game.events.length) render();
-      checkOver();
-    }
-  }
+  if (!MANUAL && started) game.step(dt);
+  deliver(game.events.splice(0));
   scene.update(dt);
+  backdrop.update(dt);
+  ui.update(dt, game);
+  if (scene.mood !== mood) { mood = scene.mood; backdrop.setMood(mood || 'calm'); }
+  backdrop.draw();
   scene.draw();
+  if (started) { saveClock += dt; if (saveClock >= SAVE_EVERY) save(); }
   requestAnimationFrame(frame);
 }
 
-document.addEventListener('click', (ev) => {
-  const t = ev.target.closest('[data-lane],[data-act]');
-  if (!t) return;
-  if (t.dataset.lane !== undefined) smack(Number(t.dataset.lane));
-  else if (t.dataset.act === 'start') start();
-});
-document.addEventListener('keydown', (ev) => {
-  const n = Number(ev.key);
-  if (n >= 1 && n <= RULES.lanes) smack(n - 1);
-  else if (ev.code === 'Space' && state.phase !== 'play') { ev.preventDefault(); start(); }
-});
-
-// Tooltips: any element with data-tip (HTML allowed).
-const tip = $('tip');
-document.addEventListener('mousemove', (ev) => {
-  const el = ev.target.closest('[data-tip]');
-  if (!el) { tip.classList.remove('on'); return; }
-  tip.innerHTML = el.dataset.tip;
-  tip.classList.add('on');
-  tip.style.left = `${Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14)}px`;
-  tip.style.top = `${Math.min(window.innerHeight - tip.offsetHeight - 8, ev.clientY + 16)}px`;
-});
-
-// Whole-number scale for the canvas so pixels stay square.
-function fit() {
-  const wide = window.innerWidth > 1060;
-  const avail = wide ? window.innerWidth - 32 - 14 - 420 : window.innerWidth - 40;
-  const availH = window.innerHeight - 70 - 140;
-  const s = Math.max(1, Math.min(4, Math.floor(avail / W), Math.max(2, Math.floor(availH / H))));
-  document.documentElement.style.setProperty('--s', s);
-  scene.scale = s;
+// ---------------------------------------------------------------- input
+function begin() {
+  if (started) return;
+  started = true;
+  audio.unlock();
+  applySound();
+  last = performance.now();
+  if (savedAt) {
+    const paid = game.applyOffline((Date.now() - savedAt) / 1000);
+    savedAt = 0;
+    if (paid) { ui.showOffline(paid); save(); }
+  }
 }
+document.addEventListener('click', (ev) => {
+  if (ev.target.closest && ev.target.closest('[data-act="play"]')) begin();
+});
+for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, () => audio.unlock(), { once: true, capture: true });
 
-$('lanes').innerHTML = Array.from({ length: RULES.lanes }, (_, i) => `<button class="btn lane" data-lane="${i}">SMACK<kbd>${i + 1}</kbd></button>`).join('');
-const sprites = await loadSprites(['slime', 'heart', 'coin', 'grass', 'tree']);
-await document.fonts.ready;
-const scene = new Scene($('scene'), sprites, $('floaters'));
-fit();
-window.addEventListener('resize', fit);
-render();
-modal(`<div class="hero-row"><img src="assets/sprites/slime.png" class="px" alt=""></div><h1>SLIME<br>SMACK</h1>
-  <p>Smack the slime's lane before it escapes.</p><button class="btn gold fight" data-act="start">PLAY</button>`);
+const typing = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT');
+document.addEventListener('keydown', (ev) => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.code === 'Escape') { if (typing(ev.target)) ev.target.blur(); else ui.dismiss(); return; }
+  if (typing(ev.target)) return;
+  if (ev.code === 'Space' || ev.code === 'Enter') {
+    if (ev.code === 'Enter' && !ui.reveal.isOpen && !ui.isBlocking()) return;
+    ev.preventDefault();
+    if (ui.reveal.isOpen || ui.isBlocking()) { if (!ev.repeat) ui.dismiss(); } else actions.spin();
+  }
+});
+document.addEventListener('keyup', (ev) => { if (ev.code === 'Space' && !typing(ev.target)) ev.preventDefault(); });
+
+const local = (ev) => {
+  const r = canvas.getBoundingClientRect();
+  const s = pageScale();
+  return [(ev.clientX - r.left) / s, (ev.clientY - r.top) / s];
+};
+canvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button > 0 || ui.isBlocking()) return;
+  const [x, y] = local(ev);
+  if (scene.hitLever(x, y)) actions.spin();
+});
+canvas.addEventListener('pointermove', (ev) => {
+  const [x, y] = local(ev);
+  canvas.style.cursor = scene.hitLever(x, y) ? 'pointer' : '';
+});
+
+// ---------------------------------------------------------------- saving and coming back
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (!started) return;
+  if (document.hidden) { hiddenAt = Date.now(); save(); return; }
+  // The frame loop sleeps in a hidden tab: pay for a long absence like a closed game.
+  const away = hiddenAt ? (Date.now() - hiddenAt) / 1000 : 0;
+  hiddenAt = 0;
+  last = performance.now();
+  if (!MANUAL && away > AWAY_MIN) {
+    const paid = game.applyOffline(away);
+    if (paid && !ui.isBlocking()) ui.showOffline(paid);
+  }
+});
+window.addEventListener('pagehide', () => { if (started) save(); });
+
+// ---------------------------------------------------------------- go
+layout();
+scene.sync(game);
+ui.showTitle();
 requestAnimationFrame(frame);
 
 // Hooks for the browser smoke test (tests/smoke.mjs). Keep these.
-window.__pw = { state, start, smack };
+window.__pw = {
+  get game() { return game; },
+  settings, scene, ui, audio, saver,
+  // Moves game time by `sec` in slices of at most 0.1 s; each slice's events go out as in a frame.
+  advance(sec) {
+    let left = sec;
+    while (left > 1e-9) {
+      const dt = Math.min(0.1, left);
+      left -= dt;
+      game.step(dt);
+      deliver(game.events.splice(0));
+    }
+    ui.update(0, game);
+  },
+  save,
+  // Runs a bot action ({ type: 'spin' | 'auto' | 'bet' | 'upgrade' | 'crate', ... }) through `actions`.
+  act(a) {
+    let ok = false;
+    if (!a) return ok;
+    if (a.type === 'spin') ok = actions.spin();
+    else if (a.type === 'auto') ok = game.autoOn ? true : !!actions.toggleAuto();
+    else if (a.type === 'bet') ok = a.ix === game.betIx ? true : (actions.bet(a.ix - game.betIx), game.betIx === a.ix);
+    else if (a.type === 'upgrade') ok = actions.buy(a.id);
+    else if (a.type === 'crate') ok = actions.crate(a.tier, a.n || 1);
+    ui.update(0, game);
+    return ok;
+  },
+};
 document.body.dataset.ready = '1';
