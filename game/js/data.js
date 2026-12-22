@@ -33,11 +33,11 @@ export const LEN_PAY = { 2: 1, 3: 4, 4: 12, 5: 40, 6: 150 };
 // before any bonus: logic.js scales the pay table of each stage to hit it.
 export const STAGES = [
   { id: 'bandit', name: 'RUSTY BANDIT', cols: 3, rows: 1, minRun: 2, rtp: 2.5, fire: 4, cost: 0 },
-  { id: 'triple', name: 'TRIPLE DECKER', cols: 3, rows: 3, minRun: 3, rtp: 2.8, fire: 5.2, cost: 300 },
-  { id: 'wide', name: 'WIDE LOAD', cols: 4, rows: 3, minRun: 3, rtp: 3.1, fire: 3.9, cost: 300e3 },
-  { id: 'mega', name: 'MEGA MACHINE', cols: 5, rows: 3, minRun: 3, rtp: 3.6, fire: 3.1, cost: 300e6 },
-  { id: 'giga', name: 'GIGA MACHINE', cols: 5, rows: 4, minRun: 3, rtp: 4.2, fire: 2.3, cost: 300e9 },
-  { id: 'omega', name: 'OMEGA MACHINE', cols: 6, rows: 4, minRun: 3, rtp: 5, fire: 1.9, cost: 300e12 },
+  { id: 'triple', name: 'TRIPLE DECKER', cols: 3, rows: 3, minRun: 3, rtp: 2.8, fire: 4.7, cost: 300 },
+  { id: 'wide', name: 'WIDE LOAD', cols: 4, rows: 3, minRun: 3, rtp: 3.1, fire: 3.4, cost: 300e3 },
+  { id: 'mega', name: 'MEGA MACHINE', cols: 5, rows: 3, minRun: 3, rtp: 3.6, fire: 2.7, cost: 300e6 },
+  { id: 'giga', name: 'GIGA MACHINE', cols: 5, rows: 4, minRun: 3, rtp: 4.2, fire: 2.0, cost: 300e9 },
+  { id: 'omega', name: 'OMEGA MACHINE', cols: 6, rows: 4, minRun: 3, rtp: 5, fire: 1.6, cost: 300e12 },
 ];
 
 export const RULES = {
@@ -74,7 +74,7 @@ export const RULES = {
 // Bets: 1, 2, 5, 10, 20, 50 ... The TABLE LIMIT upgrade unlocks the next one.
 export const BETS = [];
 for (let e = 0; e <= 9; e++) for (const m of [1, 2, 5]) BETS.push(m * 10 ** e);
-export const LIMIT_COST = { base: 6, power: 2.75 }; // cost of a bet = base * bet^power
+export const LIMIT_COST = { base: 6, power: 2.62 }; // cost of a bet = base * bet^power
 
 // ---------------------------------------------------------------- upgrades
 // cost of the next level = base * growth^level. `limit` and `stage` use their own tables.
@@ -94,7 +94,7 @@ export const UPGRADES = [
   { id: 'fire', name: 'HOT SAUCE', art: 'Hot pepper', max: 5, base: 8000, growth: 30,
     desc: 'FIRE lands 8% more often.', per: 0.08 },
   { id: 'fuse', name: 'LONGER FUSE', art: 'Firecracker', max: 4, base: 20e3, growth: 80,
-    desc: 'A MELTDOWN lasts 2 more spins.', per: 2 },
+    desc: 'A MELTDOWN lasts 1 more spin.', per: 1 },
   { id: 'heat', name: 'HOTTER MELTDOWN', art: 'Volcano', max: 5, base: 100e3, growth: 150,
     desc: 'MELTDOWN multiplier +1.', per: 1 },
   { id: 'pot', name: 'FAT POT', art: 'Honey pot', max: 5, base: 2000, growth: 25,

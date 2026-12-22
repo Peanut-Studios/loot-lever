@@ -20,7 +20,7 @@ This repo is one small game made from the studio web template (`MiBingy/web-game
 - The machine is a full-resolution canvas drawn in code (`scene.js`). Reel symbols, crates, loot and icons are Fluent Emoji 3D sprites (MIT): add one by naming its Fluent name in `data.js`, then run `python3 tools/import_art.py <clone of microsoft/fluentui-emoji>`.
 - Loot shows on rarity cards (common grey, uncommon green, rare blue, epic purple, legendary gold, mythic pink); legendary and mythic cards get a holographic foil.
 - The interface is crisp HTML and CSS: Luckiest Guy for headings, buttons and big numbers, Rubik for text, toasts, tooltips, modals, small animations. The quality bar is still the Relic Road artifact.
-- Colors: the `:root` variables in `style.css`, plus `RARITIES[].color` in `data.js` and the scene palette in `scene.js`.
+- Colors: the `:root` variables in `style.css`, plus `RARITIES[].color` in `data.js` and the machine's palettes in `scene_cabinet.js` (`LOOKS`) and `scene_kit.js`.
 - All sound is synthesized in `audio.js` (no files), played the moment of the action. Every action has a sound.
 - Every odds number shown to the player is the chance of one crate (`Game.chances()`), never an average with pity folded in.
 - Every asset not made in this repo gets a line in `CREDITS.md` with its source and license. No asset without a known license.
@@ -29,6 +29,7 @@ This repo is one small game made from the studio web template (`MiBingy/web-game
 - `tools/verify.sh` passes: syntax check, the playtest (rules and bot runs), the sound check, the web build (under 10 MB) and the browser smoke test, where the bot plays a whole run by clicking the real interface with no script errors.
 - Look at the screenshots in `build/screens/` before calling a visual change done.
 - The playtest bot (`game/js/bot.js`) still plays the real mechanic. When the mechanic changes, update the bot and keep (or add) checks. Never delete a check to get green.
+- `node tools/scene_shots.mjs` renders the machine in every state to `build/scene/` (look at them after a scene change).
 - `itch/cover.png` (630x500) is up to date: run `node tools/cover.mjs` after art changes. The studio PC uploads it to itch.io by itself within 15 minutes of the change reaching `main`, so never ask the person to upload it.
 - `itch/embed.json` holds the itch.io embed size (default 1280x720). Keep it matching the game's layout; the studio PC applies it to the itch.io page automatically.
 - `itch/page.json` is the itch.io store page: `tagline`, `genre` (action, adventure, puzzle, platformer, shooter, simulation, strategy, survival, rpg, other, ...), up to 10 `tags` (itch.io tag slugs people search, such as `roguelite` or `pixel-art`; not the genre or platform) and `description` (blank lines split paragraphs, `## ` starts a heading, `- ` lines make a list). Write it from `GAME.md` and keep it up to date with every feature change (z asked for that). The studio PC applies it automatically.

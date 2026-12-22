@@ -521,7 +521,7 @@ input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius
 #tip q { display: block; margin-top: 6px; font-style: italic; color: #c9b6ee; quotes: none; }
 #tip u { text-decoration: none; color: var(--cyan); font-weight: 700; }
 
-#toasts { position: fixed; left: 50%; top: 74px; z-index: 55; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px; pointer-events: none; width: max-content; max-width: 600px; }
+#toasts { position: fixed; left: 50%; top: 74px; z-index: 45; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px; pointer-events: none; width: max-content; max-width: 600px; }
 .toast {
   display: flex; align-items: center; gap: 9px; padding: 7px 16px 6px 9px; border-radius: 99px; font-size: 13px; line-height: 1.25; color: #fff;
   background: linear-gradient(180deg, rgba(70, 24, 128, .97), rgba(26, 7, 56, .97)); box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .45), 0 8px 20px rgba(0, 0, 0, .55);

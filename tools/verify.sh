@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Done means this passes: no script errors, the playtest passes, the web build is made
-# and the bot can play it in a real browser.
+# Done means this passes: no script errors, the playtest passes, every sound checks out,
+# the web build is made and the bot can play a whole game in a real browser.
 # Usage: tools/verify.sh   (needs Node 20+ and Playwright's Chromium)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,6 +13,9 @@ for f in game/js/*.js tests/*.mjs tools/*.mjs; do node --check "$f"; done
 
 echo "== playtest (rules + bot runs)"
 node tests/playtest.mjs
+
+echo "== sound check (every sound is audible, starts at once and does not clip)"
+node tools/audio_check.mjs | tail -4
 
 echo "== web build"
 rm -rf build/web

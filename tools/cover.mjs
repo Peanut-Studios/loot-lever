@@ -6,7 +6,7 @@ import { serve } from './serve.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
 const server = await serve('.');
-const browser = await chromium.launch();
+const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
 const page = await browser.newPage({ viewport: { width: 630, height: 500 } });
 page.on('pageerror', (e) => { console.error(e); process.exitCode = 1; });
 await page.goto(`http://127.0.0.1:${server.address().port}/tools/cover.html`);

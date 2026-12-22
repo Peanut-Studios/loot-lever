@@ -10,7 +10,7 @@
 2. Spend the profit: upgrades make the machine bigger, faster and richer; crates drop loot.
 3. Loot makes every spin pay more, completes sets (big multipliers) and unlocks the next crate.
 4. The machine grows from a 3x1 "Rusty Bandit" to a 6x4 "Omega Machine"; numbers go from 1 coin bets to quintillions.
-- One "save up, buy, new toy" beat takes 1 to 3 minutes. The whole collection takes the playtest bot about 45 minutes.
+- One "save up, buy, new toy" beat takes 1 to 3 minutes. The whole collection takes the playtest bot about 40 minutes.
 
 ## The machine
 - Reels x rows grows with the BIGGER MACHINE upgrade: 3x1, 3x3, 4x3, 5x3, 5x4, 6x4.

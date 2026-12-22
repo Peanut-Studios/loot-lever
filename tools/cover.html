@@ -1,23 +1,40 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><link rel="stylesheet" href="../game/css/style.css">
-<!-- itch.io cover, 630x500. Rendered by tools/cover.mjs. SAMPLE: stage your own game's scene. -->
+<html><head><meta charset="utf-8">
+<!-- itch.io cover, 630x500. Rendered by tools/cover.mjs: the MEGA MACHINE on a jackpot (the scene demo
+     harness stages it), the title on top and loot spilling out below. -->
 <style>
-  html, body { margin: 0; width: 630px; height: 500px; overflow: hidden; background: #0b0910; }
-  #scene { position: absolute; left: -165px; top: -40px; width: 960px; height: 540px; image-rendering: pixelated; }
-  .shade { position: absolute; inset: 0; background: linear-gradient(rgba(11,9,16,.85) 0, rgba(11,9,16,0) 32%, rgba(11,9,16,0) 72%, rgba(11,9,16,.9) 100%); }
-  .title { position: absolute; top: 30px; left: 0; right: 0; text-align: center; font-family: 'Press Start 2P'; font-size: 44px; line-height: 1.25; color: #ffd23a; text-shadow: 5px 5px 0 #4a2f00; }
-  .tag { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; font-family: 'Press Start 2P'; font-size: 13px; color: #ece4f4; text-shadow: 2px 2px 0 #000; }
-  .floaters { display: none; }
+  @font-face { font-family: 'Luckiest Guy'; src: url('../game/assets/fonts/LuckiestGuy-Regular.ttf'); }
+  @font-face { font-family: 'Rubik'; src: url('../game/assets/fonts/Rubik-Variable.ttf'); font-weight: 300 900; }
+  html, body { margin: 0; width: 630px; height: 500px; overflow: hidden; background: #1a0633; }
+  iframe { position: absolute; left: 0; top: 0; width: 630px; height: 500px; border: 0; }
+  .shade { position: absolute; inset: 0; background: linear-gradient(rgba(20, 4, 44, .82) 0, rgba(20, 4, 44, 0) 30%, rgba(20, 4, 44, 0) 74%, rgba(20, 4, 44, .88) 100%); }
+  .title { position: absolute; top: 10px; left: 0; right: 0; text-align: center; font: 400 84px/1 'Luckiest Guy'; letter-spacing: .03em;
+    background: linear-gradient(#fff6c2 8%, #ffd23a 42%, #ff9d1a 60%, #ff3ea5 92%); -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 3px 0 #4a0a52) drop-shadow(0 6px 0 #2a0638) drop-shadow(0 10px 14px rgba(0, 0, 0, .55)); -webkit-text-stroke: 0; }
+  .tag { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center; font: 800 17px/1 'Rubik'; letter-spacing: .14em; color: #fff4d6; text-shadow: 0 2px 0 #2a0638, 0 0 12px rgba(0, 0, 0, .8); }
+  .loot { position: absolute; width: 92px; height: 92px; filter: drop-shadow(0 8px 10px rgba(0, 0, 0, .55)); }
 </style></head>
-<body><canvas id="scene" width="320" height="180"></canvas><div class="shade"></div>
-<div class="title">SLIME<br>SMACK</div><div class="tag">SMACK IT BEFORE IT ESCAPES</div><div id="fl" class="floaters"></div>
+<body>
+<iframe id="machine" src="scene_demo.html?stage=3&state=jackpot&w=630&h=500&at=1.0&seed=5"></iframe>
+<div class="shade"></div>
+<img class="loot" src="../game/assets/sprites/crate_gift.png" style="left:-6px;top:330px;transform:rotate(-14deg)">
+<img class="loot" src="../game/assets/sprites/unicorn.png" style="left:64px;top:372px;width:84px;height:84px;transform:rotate(8deg)">
+<img class="loot" src="../game/assets/sprites/crate_box.png" style="left:538px;top:326px;transform:rotate(12deg)">
+<img class="loot" src="../game/assets/sprites/crate_pod.png" style="left:476px;top:376px;width:84px;height:84px;transform:rotate(-9deg)">
+<img class="loot" src="../game/assets/sprites/die.png" style="left:8px;top:240px;width:66px;height:66px;transform:rotate(-20deg)">
+<div class="title">LOOT LEVER</div>
+<div class="tag">SPIN · WIN · UNBOX WEIRD LOOT</div>
 <script type="module">
-import { Scene, loadSprites } from '../game/js/scene.js';
-const sp = await loadSprites(['slime', 'grass', 'tree'], '../game/assets/sprites/');
-await document.fonts.ready;
-const scene = new Scene(document.getElementById('scene'), sp, document.getElementById('fl'));
-scene.handle([{ type: 'spawn', lane: 2 }]);
-scene.update(0.5);
-scene.draw();
+await document.fonts.load('20px "Luckiest Guy"');
+await document.fonts.load('800 17px "Rubik"');
+await Promise.all([...document.images].map((i) => i.decode().catch(() => {})));
+const frame = document.getElementById('machine');
+for (let i = 0; i < 600; i++) {
+  const b = frame.contentDocument && frame.contentDocument.body;
+  if (b && b.dataset.ready === '1') break;
+  await new Promise((r) => setTimeout(r, 50));
+}
+const info = frame.contentDocument.getElementById('info');
+if (info) info.style.display = 'none';
 document.body.dataset.ready = '1';
 </script></body></html>

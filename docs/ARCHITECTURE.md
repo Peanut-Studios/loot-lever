@@ -8,10 +8,10 @@ rng.js       seeded random numbers                               no DOM
 logic.js     the rules: class Game                               no DOM
 bot.js       the playtest bot                                    no DOM
 save.js      Saver (localStorage + IndexedDB), save codes
-audio.js     all sound, synthesized (Web Audio)                  (may split into audio_*.js)
+audio.js     all sound, synthesized (Web Audio)                  + audio_engine.js (mix, limiter, voices), audio_sfx.js (the effects), audio_music.js (the groove)
 backdrop.js  the liquid backdrop behind the whole page
-scene.js     the machine on the stage canvas                     (may split into scene_*.js)
-ui.js        panels, modals, toasts, tooltips                    (may split into ui_*.js)
+scene.js     the machine on the stage canvas                     + scene_cabinet.js (layout, per-stage looks), scene_kit.js (paint helpers), scene_fx.js (particles)
+ui.js        panels, modals, toasts, tooltips                    + ui_dom.js, ui_text.js, ui_cards.js, ui_panels.js, ui_reveal.js, ui_modals.js, ui_tips.js
 main.js      wiring: the frame loop, input, saving, window.__pw
 ```
 
@@ -76,7 +76,7 @@ export class Scene {
   mood                           // read by main.js: 'calm' | 'win' | 'big' | 'melt' -> backdrop.setMood
 }
 ```
-The canvas is full resolution (device pixel ratio), drawn in code. The stage panel is roughly 16:10 and can be as small as 480x300 CSS pixels. The scene owns: the cabinet, the reels and their symbols, the win highlight, the jackpot marquee (shows `game.pot`), the meltdown counter, the lever, particles (coins, sparks, confetti), screen shake. It must look right for every `STAGES` grid (3x1 to 6x4) and at every spin time (1.1 s down to 0.22 s: at high speed the reels blur and stop almost together).
+The canvas is full resolution (device pixel ratio), drawn in code. The stage panel is 620x494 CSS pixels in the 1280x720 page and can be any shape down to 480x300: the machine is fitted into whatever it gets. More than 80 events in one `handle` call (a long `__pw.advance`) make the scene `sync` and animate only the last few. The scene owns: the cabinet, the reels and their symbols, the win highlight, the jackpot marquee (shows `game.pot`), the meltdown counter, the lever, particles (coins, sparks, confetti), screen shake. It must look right for every `STAGES` grid (3x1 to 6x4) and at every spin time (1.1 s down to 0.22 s: at high speed the reels blur and stop almost together).
 
 ## `backdrop.js`
 ```js
@@ -99,14 +99,18 @@ export const audio = {
   handle(events, game)     // plays everything that follows from game events
   ui(name)                 // interface sounds: 'click' 'buy' 'deny' 'tab' 'open' 'close' 'lever' 'bet'
   reveal(rarity, isNew)    // the crate reveal stinger ('C' ... 'M'); ui calls it when a card flips
+  deferLoot(on)            // on: handle() leaves the set / crate_unlock / ending sounds to play()
+  play(name)               // 'set' 'setFull' 'unlock' 'ending'
 }
 ```
 No audio files. No sound may lag: schedule at `ctx.currentTime`. At high spin speed (4+ spins a second) sounds are thinned out so it never turns to mush. Louder, longer and sillier for bigger wins and rarer loot. `tools/audio_check.mjs` renders each sound offline and checks it is audible, starts at once and does not clip.
 
+Two timings are copied by hand, so change both sides together: the reel stop times (`reelStops` in `audio_sfx.js` mirrors `onSpinStart` in `scene.js`), and the delay of the set / unlock / ending sounds after a crate (`audio.js` mirrors the reveal's shake time in `ui_reveal.js`). `ui_text.js` has `chancesAt(points)`, a copy of `Game.chances()` used to show LUCKY GLOVES before and after: change it with the rules.
+
 ## `ui.js`
 ```js
 export class UI {
-  constructor({ game, actions, settings, sprites })   // builds the panels inside index.html
+  constructor({ game, actions, settings, sprites, audio })   // builds the panels inside index.html; audio for ui() and reveal()
   setGame(game)                 // after a load or import
   handle(events, game)          // toasts, crate reveal, set and ending modals, panel refresh
   update(dt, game)              // cheap per-frame refresh: coins, prices you can afford, the bet
@@ -114,6 +118,8 @@ export class UI {
 }
 ```
 `actions` (given by `main.js`): `spin()`, `toggleAuto()`, `bet(delta)`, `betMax()`, `buy(id)`, `crate(t, n)`, `setSetting(key, value)`, `exportSave()`, `importSave(code)`, `reset()`. The UI never changes the game itself.
+
+Game time waits for PLAY: the frame loop does not `step` behind the title. Events from a click reach scene, audio and ui on the next frame. Above 1280x720 the whole page is scaled up (`--s`), and `body.lite` (set by `main.js` when frames are slow) drops the glass blur.
 
 `settings` (saved with the game): `{ volume: 0.7, music: true, muted: false, popups: 'all' | 'rare' | 'legend' | 'mythic', notices: true }`.
 
@@ -123,7 +129,8 @@ export class UI {
 - `[data-act="bet-down"]`, `[data-act="bet-up"]`, `[data-act="bet-max"]`; `#betValue` shows the bet.
 - `[data-up="<upgrade id>"]` the buy button of an upgrade (has `disabled` when it cannot be bought; `.maxed` when maxed).
 - `[data-crate="<tier 0-5>"][data-n="1|10|100"]` buy and open crates (`disabled` when it cannot be bought).
-- `[data-act="close"]` closes the open modal or reveal. `#modal.on` while a modal is open. The crate reveal is `#reveal.on`.
+- `[data-act="close"]` closes the open modal or reveal. `#modal.on` while a modal is open. The crate reveal is `#reveal.on`; its first click may only skip the shake, the next one closes it.
+- `[data-set="popups"][data-val="all|rare|legend|mythic"]` in the settings modal.
 - `[data-act="loot"]`, `[data-act="stats"]`, `[data-act="settings"]`, `[data-act="pays"]` open those modals.
 - `#coins` shows the coins, `#rate` the coins per second, `#lootCount` like `12/78`.
 - `window.__pw = { game (getter), settings, scene, ui, audio, saver, advance(sec), save(), act(botAction) }`. `act` runs a bot action through the same code paths as a click.
