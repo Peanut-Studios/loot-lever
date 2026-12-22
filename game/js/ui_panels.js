@@ -1,179 +1,135 @@
-// The always-visible panels: upgrades (left), the control bar (middle), crates and the drop feed (right).
-// Rows are built once and then only their text, classes and `disabled` change, so a click never lands on a rebuilt button.
-import { UPGRADES, CRATES, RULES, BETS, REGULAR_PER_CRATE, fmt } from './data.js';
-import { $, $$, text, html, attr, cls, pop, sprite, coin, short, money, mult } from './ui_dom.js';
-import { upgradeInfo, setLabel } from './ui_text.js';
-import { dropCard, RANK } from './ui_cards.js';
-
-const WIN_LABEL = { win: 'LAST WIN', big: 'BIG WIN!', mega: 'MEGA WIN!!', insane: 'INSANE WIN!!!' };
-const FEED_MAX = 6;
+// The side panels: the machines and the crate counter (left), the upgrades (right).
+// Rows are built once; after that only their text, classes and `disabled` change, so a click never lands on a rebuilt button.
+import { UPGRADES, MACHINES, RARITIES, RULES, REGULAR_PER_MACHINE } from './data.js';
+import { $, $$, text, attr, cls, css, pop, sprite, coin, prizeImg, price, pct } from './ui_dom.js';
+import { upgradeInfo, setLabel, lockLine } from './ui_text.js';
 
 export class Panels {
   constructor() {
     this.el = {
-      upgrades: $('#upgrades'), crates: $('#crates'), feed: $('#feedList'),
-      bet: $('#betValue'), betDown: $('[data-act="bet-down"]'), betUp: $('[data-act="bet-up"]'), betMax: $('[data-act="bet-max"]'),
-      spin: $('#btnSpin'), spinWord: $('#spinWord'), spinSub: $('#spinSub'), auto: $('#btnAuto'),
-      machine: $('#machineName'), ways: $('#machineWays'), lastWin: $('#lastWin'), lastWinLbl: $('#lastWinLbl'), lastWinVal: $('#lastWinVal'),
+      machines: $('#machines'), upgrades: $('#upgrades'), pane: $('#cratePane'), crateOf: $('#crateOf'), why: $('#crateWhy'), pitch: $('#cratePitch'),
+      fillBar: $('#fillBar'), fillNum: $('#fillNum'), odds: $('#oddsChips'),
+      crate: { 1: $('[data-crate="1"]'), 3: $('[data-crate="3"]') },
     };
-    this.up = {};
-    this.upCost = {};
-    this.crateKey = '';
-    this.crateBtns = [];
-    this.feed = [];
-    this.holdWin = 0;
+    this.cratePrice = { 1: $('[data-crate="1"] .cb-p b'), 3: $('[data-crate="3"] .cb-p b') };
+    this.buildMachines();
+    this.buildOdds();
     this.buildUpgrades();
   }
+
+  // ------------------------------------------------------------ machines
+  buildMachines() {
+    this.el.machines.innerHTML = MACHINES.map((m, i) => {
+      const pips = m.prizes.map((p) => `<i class="pip r-${p.rarity}" data-pip="${p.id}"></i>`).join('');
+      return `<div class="mrow" data-mrow="${i}" data-tip="@machine:${i}" style="--mc:${m.colors.body};--mt:${m.colors.trim};--mn:${m.colors.neon}">`
+        + `<button class="mbtn" data-machine="${i}">`
+        + `<span class="m-tile">${prizeImg(m.prizes[0].id)}${sprite('ic_lock', 'm-lock')}</span>`
+        + `<span class="m-txt"><span class="m-l1"><b class="m-name">${m.name}</b><span class="m-n"></span></span>`
+        + `<span class="m-l2"><span class="pips">${pips}</span><i class="setbadge"></i></span></span></button>`
+        + `<div class="m-foot"><span class="m-need"></span><button class="jelly gold m-open" data-act="unlock" aria-label="Open ${m.name}">${coin}<span></span></button></div></div>`;
+    }).join('');
+    this.rows = MACHINES.map((m, i) => {
+      const row = $(`[data-mrow="${i}"]`, this.el.machines);
+      return {
+        row, btn: $('.mbtn', row), n: $('.m-n', row), badge: $('.setbadge', row), need: $('.m-need', row), open: $('.m-open', row), price: $('.m-open span', row),
+        pips: Object.fromEntries($$('[data-pip]', row).map((p) => [p.dataset.pip, p])),
+      };
+    });
+  }
+  patchMachines(g) {
+    const open = g.unlocked();
+    MACHINES.forEach((m, i) => {
+      const r = this.rows[i];
+      const isOpen = i < open; const next = i === open; const here = i === g.machine;
+      cls(r.row, 'on', here); cls(r.btn, 'on', here);
+      cls(r.row, 'locked', !isOpen); cls(r.row, 'next', next);
+      attr(r.btn, 'disabled', !(here || g.canSwitch(i)));
+      if (isOpen) {
+        const n = g.setOf(i);
+        text(r.n, `${n}/${REGULAR_PER_MACHINE}`);
+        text(r.badge, setLabel(n));
+        cls(r.row, 'set', n >= RULES.setNeed && n < REGULAR_PER_MACHINE);
+        cls(r.row, 'full', n >= REGULAR_PER_MACHINE);
+        for (const p of m.prizes) cls(r.pips[p.id], 'on', g.owned(p.id));
+      } else if (next) {
+        const can = g.canBuy('machine');
+        text(r.n, '');
+        text(r.need, lockLine(g, false) || (can ? 'Ready: open it!' : `${price(m.cost - g.coins)} more coins`));
+        text(r.price, price(m.cost));
+        attr(r.open, 'disabled', !can);
+      } else text(r.n, price(m.cost));
+      cls(r.row, 'can', next && g.canBuy('machine'));
+    });
+  }
+  popMachine(ix) { const r = this.rows[ix]; if (r) pop(r.row, 'fresh'); }
+
+  // ------------------------------------------------------------ the crate counter
+  buildOdds() {
+    this.el.odds.innerHTML = RARITIES.map((r) => `<span class="odd r-${r.id}"><i>${r.name}</i><b data-odd="${r.id}"></b></span>`).join('');
+    this.odds = Object.fromEntries($$('[data-odd]', this.el.odds).map((b) => [b.dataset.odd, b]));
+  }
+  patchCrate(g) {
+    const e = this.el;
+    const m = MACHINES[g.machine];
+    text(e.crateOf, m.name);
+    attr(e.pitch, 'hidden', g.unlocked() >= 4); // the list of machines needs the room by then
+    css(e.pane, '--mc', m.colors.body);
+    const sizes = g.bulkSizes();
+    for (const n of [1, 3]) {
+      const has = sizes.includes(n);
+      attr(e.crate[n], 'hidden', !has);
+      if (!has) { attr(e.crate[n], 'disabled', true); continue; }
+      text(this.cratePrice[n], price(g.cratePrice(n)));
+      attr(e.crate[n], 'disabled', !g.canCrate(n));
+    }
+    const cost = g.cratePrice(1);
+    const full = !g.crateFits(1);
+    text(e.why, full ? 'The machine is full: grab some prizes first.' : g.coins < cost ? `${price(cost - g.coins)} more coins for the next crate.` : sizes.length > 1 && !g.crateFits(3) ? 'Room for one crate, not for three.' : 'Ready when you are.');
+    cls(e.why, 'bad', full);
+    cls(e.pane, 'can', g.canCrate(1));
+    const ch = g.chances('crate');
+    for (const r of RARITIES) text(this.odds[r.id], pct(ch[r.id]));
+    const inside = g.inside();
+    text(e.fillNum, `${inside}/${RULES.capacity}`);
+    css(e.fillBar, 'width', `${Math.min(100, Math.round((inside / RULES.capacity) * 100))}%`);
+    cls(e.fillBar, 'full', full);
+  }
+  denyCrate() { pop(this.el.pane, 'deny'); }
 
   // ------------------------------------------------------------ upgrades
   buildUpgrades() {
     this.el.upgrades.innerHTML = UPGRADES.map((u) => `<div class="up" data-row="${u.id}" data-tip="@up:${u.id}">`
-      + `<div class="up-ico">${sprite(`up_${u.id}`)}<span class="up-lv"></span></div>`
-      + `<div class="up-txt"><b class="up-name">${u.name}</b><span class="up-fx"></span></div>`
-      + `<button class="jelly gold buy" data-up="${u.id}">${coin}<span class="buy-p"></span></button></div>`).join('');
+      + `<div class="up-ico">${sprite(`up_${u.id}`)}</div>`
+      + `<div class="up-txt"><span class="up-l1"><b class="up-name">${u.name}</b><span class="up-lv"></span></span><span class="up-fx"></span></div>`
+      + `<button class="jelly gold buy" data-up="${u.id}">${coin}${sprite('ic_lock', 'lock')}<span class="buy-p"></span></button></div>`).join('');
+    this.up = {};
     for (const u of UPGRADES) {
       const row = $(`[data-row="${u.id}"]`, this.el.upgrades);
       this.up[u.id] = { row, lv: $('.up-lv', row), fx: $('.up-fx', row), btn: $('.buy', row), price: $('.buy-p', row) };
     }
   }
-  refreshUpgrades(g) {
+  patchUpgrades(g) {
     for (const u of UPGRADES) {
       const r = this.up[u.id];
       const lv = g.up[u.id];
-      const max = lv >= u.max;
+      const why = g.blocked(u.id);
       const cost = g.upgradeCost(u.id);
-      this.upCost[u.id] = cost;
-      text(r.lv, `${lv}`);
-      cls(r.lv, 'hide', max || lv === 0 || u.max === 1);
+      const max = why === 'max';
+      const locked = why === 'set' || why === 'grip';
+      text(r.lv, u.max === 1 ? (max ? 'OWNED' : '') : u.id === 'machine' ? `${lv + 1}/${u.max + 1}` : max ? `LV ${lv} MAX` : `LV ${lv}`);
       text(r.fx, upgradeInfo(g, u).fx);
-      text(r.price, max ? 'MAX' : fmt(cost));
+      text(r.price, max ? 'MAX' : price(cost));
+      attr(r.btn, 'disabled', why !== '');
       cls(r.btn, 'maxed', max);
       cls(r.row, 'maxed', max);
+      cls(r.row, 'can', why === '');
+      cls(r.row, 'blocked', locked);
       cls(r.row, 'owned', lv > 0);
-    }
-  }
-  tickUpgrades(g) {
-    for (const u of UPGRADES) {
-      const r = this.up[u.id];
-      const cost = this.upCost[u.id];
-      const max = cost === Infinity;
-      const can = !max && g.coins >= cost;
-      attr(r.btn, 'disabled', !can);
-      cls(r.row, 'can', can);
-      cls(r.row, 'far', !max && cost > Math.max(100, g.coins * 60));
+      cls(r.row, 'far', why === 'coins' && cost > Math.max(60, g.coins * 50));
     }
   }
   popUpgrade(id) { const r = this.up[id]; if (r) { pop(r.row, 'bought'); pop(r.lv, 'pop'); } }
+  deny(row) { pop(row, 'deny'); }
 
-  // ------------------------------------------------------------ crates
-  buildCrates(g) {
-    const sizes = g.bulkSizes();
-    this.el.crates.innerHTML = CRATES.map((c, t) => {
-      if (!g.crateUnlocked(t)) {
-        return `<div class="crate locked" data-crow="${t}" data-tip="@crate:${t}">`
-          + `<div class="crate-ico">${sprite(`crate_${c.id}`)}${sprite('ic_lock', 'lock')}</div>`
-          + `<div class="crate-info"><div class="crate-l1"><b class="crate-name">${c.name}</b><span class="crate-n"></span></div>`
-          + `<span class="crate-need">${RULES.unlockNeed} different loot from ${CRATES[t - 1].name}</span>`
-          + '<div class="lockbar"><i></i></div></div></div>';
-      }
-      const pips = c.loot.map((l) => `<i class="pip r-${l.rarity}" data-pip="${l.id}"></i>`).join('');
-      const btns = sizes.map((n) => `<button class="jelly pink cbuy" data-crate="${t}" data-n="${n}">`
-        + `<span class="cb-n">${n === 1 ? 'OPEN' : `x${n}`}</span><span class="cb-p">${coin}<b></b></span></button>`).join('');
-      return `<div class="crate" data-crow="${t}" data-tip="@crate:${t}"><div class="crate-top">`
-        + `<div class="crate-ico">${sprite(`crate_${c.id}`)}</div>`
-        + `<div class="crate-info"><div class="crate-l1"><b class="crate-name">${c.name}</b><span class="crate-n"></span></div>`
-        + `<div class="crate-l2"><span class="crate-set">${c.set}</span><i class="setbadge"></i></div>`
-        + `<div class="pips">${pips}</div></div></div>`
-        + `<div class="crate-buy n${sizes.length}">${btns}</div></div>`;
-    }).join('');
-    this.crateRows = CRATES.map((c, t) => {
-      const row = $(`[data-crow="${t}"]`, this.el.crates);
-      return {
-        row, n: $('.crate-n', row), badge: $('.setbadge', row), bar: $('.lockbar i', row),
-        pips: Object.fromEntries($$('[data-pip]', row).map((p) => [p.dataset.pip, p])),
-      };
-    });
-    this.crateBtns = $$('[data-crate]', this.el.crates).map((btn) => ({ btn, t: Number(btn.dataset.crate), n: Number(btn.dataset.n), p: $('.cb-p b', btn), price: Infinity }));
-  }
-  // Returns the crates that were just unlocked on the page (to wiggle them).
-  refreshCrates(g) {
-    const key = `${g.bulkSizes().length}|${CRATES.map((_, t) => (g.crateUnlocked(t) ? 1 : 0)).join('')}`;
-    if (key !== this.crateKey) { this.crateKey = key; this.buildCrates(g); }
-    CRATES.forEach((c, t) => {
-      const r = this.crateRows[t];
-      if (!g.crateUnlocked(t)) {
-        const have = Math.min(g.distinct(t - 1), RULES.unlockNeed);
-        text(r.n, `${have}/${RULES.unlockNeed}`);
-        r.bar.style.width = `${(have / RULES.unlockNeed) * 100}%`;
-        return;
-      }
-      const kind = g.setOf(t);
-      text(r.n, `${g.distinct(t)}/${REGULAR_PER_CRATE}`);
-      text(r.badge, setLabel(kind));
-      cls(r.row, 'set', kind === 'set');
-      cls(r.row, 'full', kind === 'full');
-      for (const l of c.loot) cls(r.pips[l.id], 'on', g.owned(l.id));
-    });
-    for (const b of this.crateBtns) { b.price = g.cratePrice(b.t, b.n); text(b.p, fmt(b.price)); }
-  }
-  tickCrates(g) {
-    for (const b of this.crateBtns) attr(b.btn, 'disabled', !(g.coins >= b.price));
-    if (this.crateRows) this.crateRows.forEach((r, t) => { if (g.crateUnlocked(t)) cls(r.row, 'can', g.coins >= (this.crateBtns.find((b) => b.t === t) || {}).price); });
-  }
-  wiggleCrate(t) { const r = this.crateRows && this.crateRows[t]; if (r) pop(r.row, 'fresh'); }
-
-  // The latest drops, newest first. A bulk opening adds its best drops.
-  pushFeed(drops) {
-    const sorted = drops.slice().sort((a, b) => RANK[a.rarity] - RANK[b.rarity] || (a.isNew ? 1 : 0) - (b.isNew ? 1 : 0));
-    for (const d of sorted.slice(-FEED_MAX)) this.feed.unshift(d);
-    this.feed.length = Math.min(this.feed.length, FEED_MAX);
-    this.el.feed.innerHTML = this.feed.map((d, i) => dropCard(d, i < Math.min(sorted.length, FEED_MAX) ? `style="--i:${i}" data-fresh` : '')).join('');
-  }
-  clearFeed() { this.feed = []; this.el.feed.innerHTML = '<span class="feed-empty">Open a crate: your loot shows up here.</span>'; }
-
-  // ------------------------------------------------------------ the control bar
-  refreshMachine(g) {
-    const s = g.stage;
-    text(this.el.machine, s.rows === 1 ? '1 LINE' : `${fmt(s.rows ** s.cols)} WAYS`);
-    text(this.el.ways, `${s.rows === 1 ? `${s.cols} reels · a pair pays` : `${s.cols}x${s.rows} reels`} · returns ${mult(g.ev())} the bet`);
-  }
-  tickControls(g) {
-    const e = this.el;
-    const limit = g.up.limit;
-    const chosen = BETS[Math.min(g.betIx, limit)];
-    const melt = g.melt.left > 0;
-    const bet = g.bet();
-    const house = !melt && g.coins < bet;
-    text(e.bet, short(chosen));
-    cls(e.bet, 'low', !melt && bet < chosen);
-    attr(e.betDown, 'disabled', g.betIx <= 0);
-    attr(e.betUp, 'disabled', g.betIx >= limit);
-    attr(e.betMax, 'disabled', g.betIx >= limit);
-    text(e.spinWord, melt ? 'FREE' : 'SPIN');
-    text(e.spinSub, melt ? `${g.melt.left} LEFT · ${mult(g.melt.mult)}` : house ? 'ON THE HOUSE' : `BET ${short(bet)}`);
-    cls(e.spin, 'free', melt || house);
-    attr(e.auto, 'hidden', !(g.up.auto > 0));
-    cls(e.auto, 'on', g.autoOn && g.up.auto > 0);
-  }
-  // The readout over the controls: what the last spin paid.
-  showWin(ev, quick) {
-    const e = this.el;
-    if (performance.now() < this.holdWin) return;
-    if (ev.type === 'melt_end') {
-      text(e.lastWinLbl, 'MELTDOWN PAID');
-      text(e.lastWinVal, `+${money(ev.total)}`);
-      e.lastWin.dataset.tier = 'melt';
-      pop(e.lastWin, 'pop');
-      this.holdWin = performance.now() + 1800;
-    } else if (ev.total > 0) {
-      text(e.lastWinLbl, ev.jackpot > 0 ? 'JACKPOT!' : WIN_LABEL[ev.tier] || 'LAST WIN');
-      text(e.lastWinVal, `+${money(ev.total)}`);
-      e.lastWin.dataset.tier = ev.jackpot > 0 ? 'jackpot' : ev.tier;
-      if (!quick || ev.tier !== 'win') pop(e.lastWin, 'pop');
-    } else if (ev.refund > 0) {
-      text(e.lastWinLbl, 'STONE FACE');
-      text(e.lastWinVal, 'BET BACK');
-      e.lastWin.dataset.tier = 'refund';
-    } else if (!quick) e.lastWin.dataset.tier = 'none';
-  }
+  patch(g) { this.patchMachines(g); this.patchCrate(g); this.patchUpgrades(g); }
 }

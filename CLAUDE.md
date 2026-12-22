@@ -3,33 +3,38 @@
 This repo is one small game made from the studio web template (`MiBingy/web-game-template`). Read `GAME.md` first: it is the design and the scope.
 
 ## Scope
-- z asked for an incremental slot machine with collecting ("mystery boxes ... collect loot with ur profit", 2026-12-21) and said "for the gambling game go crazy". One core verb (pull the lever), a 1 to 3 minute "save up, buy, new toy" loop, inside a long collection (6 crates, 84 loot). `GAME.md` is the scope.
+- z asked for an incremental slot machine with collecting ("mystery boxes ... collect loot with ur profit", 2026-12-21, "for the gambling game go crazy"), then after playing it: "the slot machine game is just alright. change it to a claw machine game. i like the pachinko game" and "the performance of the slot machine is also not so great" (2026-12-22). So this is a claw machine incremental: one core verb (grab a prize with the claw), real physics, a 1 to 3 minute "save up, buy, new toy" loop, inside a long collection (6 machines, 72 plush prizes, crates). `GAME.md` is the scope.
 - Cut features before cutting polish. If it is not in `GAME.md`, it is out of scope.
 - `docs/ARCHITECTURE.md` is the contract between modules (state, events, page hooks). Change it together with the code.
 - Coins are play money only. Never add real-money wording, purchases or ads.
 
 ## Stack and layout
-- Plain JavaScript ES modules, HTML and CSS. No bundler, no framework, no build step: `game/` is the web build.
-- `game/index.html` the page, `game/css/style.css` the interface, `game/js/` code, `game/assets/` sprites and fonts, `tests/` the playtest, `tools/` scripts.
-- Keep the rules pure and runnable in Node (`data.js`, `logic.js`, `rng.js`, `bot.js`: no DOM). Drawing lives in `scene*.js` and `backdrop.js`, sound in `audio*.js`, the page in `index.html`, `ui*.js` and `main.js`.
+- Plain JavaScript ES modules, HTML and CSS. No bundler, no framework, no build step: `game/` is the web build. three.js is vendored in `game/vendor/three`.
+- `game/index.html` the page, `game/css/style.css` the interface, `game/js/` code, `game/assets/` sprites, prize pictures and fonts, `tests/` the playtest, `tools/` scripts.
+- Keep the rules pure and runnable in Node (`data.js`, `physics.js`, `logic.js`, `rng.js`, `bot.js`: no DOM). The 3D machine lives in `scene*.js`, the prizes' models in `plush.js` and `looks/`, sound in `audio*.js`, the page in `index.html`, `ui*.js` and `main.js`.
+- The physics must stay deterministic (same seed, same game): the tests and the bot rely on it.
 - `window.__pw` and the page hooks listed in `docs/ARCHITECTURE.md` are what the browser smoke test clicks. Keep them working.
 - Progress is saved in `localStorage` and IndexedDB (`save.js`, `SAVE_KEY`). Never break old saves: `Game.fromJSON` repairs missing fields, so add new state with a default there.
 
-## Look (this game: a casino fever dream, NOT pixel art; z asked for a distinct style per game and "go crazy" for this one)
-- Glossy, loud and over the top: a slow liquid psychedelic backdrop behind the whole page, dark glass panels over it, candy-gloss buttons, chrome and gold headings, chasing bulbs, sunbursts, coin fountains, confetti, screen shake. A MELTDOWN boils everything red.
-- The machine is a full-resolution canvas drawn in code (`scene.js`). Reel symbols, crates, loot and icons are Fluent Emoji 3D sprites (MIT): add one by naming its Fluent name in `data.js`, then run `python3 tools/import_art.py <clone of microsoft/fluentui-emoji>`.
-- Loot shows on rarity cards (common grey, uncommon green, rare blue, epic purple, legendary gold, mythic pink); legendary and mythic cards get a holographic foil.
-- The interface is crisp HTML and CSS: Luckiest Guy for headings, buttons and big numbers, Rubik for text, toasts, tooltips, modals, small animations. The quality bar is still the Relic Road artifact.
-- Colors: the `:root` variables in `style.css`, plus `RARITIES[].color` in `data.js` and the machine's palettes in `scene_cabinet.js` (`LOOKS`) and `scene_kit.js`.
+## Runs light (z's PC fans went loud on the slot machine and the pachinko game)
+- One WebGL canvas (the machine), opaque, no post-processing. The scene draws only when something on it changed and at most 60 times a second (30 as a setting); the pixel ratio is capped at 1.5.
+- No `backdrop-filter`, no animated full-page backdrop, no CSS animation that runs forever on a big element.
+- The smoke test prints draw calls, triangles and frame times. Look at them after a scene change.
+
+## Look (this game: a loud glossy arcade at night, NOT pixel art; z asked for a distinct style per game and "go crazy" for this one)
+- The machine is the star, in 3D (`scene.js`, three.js): a chunky candy-coloured cabinet with chrome trim and a marquee, a three-pronged chrome claw on a cable, each machine in its own colours (`MACHINES[].colors`).
+- Prizes are round squishy plush with faces, modelled in code (`plush.js`, one function per prize in `game/js/looks/`): follow `docs/PLUSH.md`, and look at `node tools/plush_sheet.mjs <machine>` before calling a plush done. After changing a look run `node tools/prize_icons.mjs` (the prize pictures of the interface).
+- Prizes show on rarity cards (common grey, uncommon green, rare blue, epic purple, legendary gold, mythic pink); legendary and mythic cards get a holographic foil.
+- The interface is crisp HTML and CSS: solid dark panels with neon edges, candy-gloss buttons, Luckiest Guy for headings, buttons and big numbers, Rubik for text, toasts, tooltips, modals, small animations. Icons of upgrades are Fluent Emoji 3D sprites (MIT): name one in `data.js`, then run `python3 tools/import_art.py <clone of microsoft/fluentui-emoji>`. The quality bar is still the Relic Road artifact.
+- Colors: the `:root` variables in `style.css`, plus `RARITIES[].color` and `MACHINES[].colors` in `data.js`.
 - All sound is synthesized in `audio.js` (no files), played the moment of the action. Every action has a sound.
-- Every odds number shown to the player is the chance of one crate (`Game.chances()`), never an average with pity folded in.
+- Every odds number shown to the player is the chance of one crate prize (`Game.chances()`), never an average with pity folded in.
 - Every asset not made in this repo gets a line in `CREDITS.md` with its source and license. No asset without a known license.
 
 ## Done means
 - `tools/verify.sh` passes: syntax check, the playtest (rules and bot runs), the sound check, the web build (under 10 MB) and the browser smoke test, where the bot plays a whole run by clicking the real interface with no script errors.
 - Look at the screenshots in `build/screens/` before calling a visual change done.
 - The playtest bot (`game/js/bot.js`) still plays the real mechanic. When the mechanic changes, update the bot and keep (or add) checks. Never delete a check to get green.
-- `node tools/scene_shots.mjs` renders the machine in every state to `build/scene/` (look at them after a scene change).
 - `itch/cover.png` (630x500) is up to date: run `node tools/cover.mjs` after art changes. The studio PC uploads it to itch.io by itself within 15 minutes of the change reaching `main`, so never ask the person to upload it.
 - `itch/embed.json` holds the itch.io embed size (default 1280x720). Keep it matching the game's layout; the studio PC applies it to the itch.io page automatically.
 - `itch/page.json` is the itch.io store page: `tagline`, `genre` (action, adventure, puzzle, platformer, shooter, simulation, strategy, survival, rpg, other, ...), up to 10 `tags` (itch.io tag slugs people search, such as `roguelite` or `pixel-art`; not the genre or platform) and `description` (blank lines split paragraphs, `## ` starts a heading, `- ` lines make a list). Write it from `GAME.md` and keep it up to date with every feature change (z asked for that). The studio PC applies it automatically.
@@ -39,5 +44,6 @@ This repo is one small game made from the studio web template (`MiBingy/web-game
 - Small commits with plain messages. PR description: what changed, how it was verified (paste the playtest output).
 
 ## Balance
-- `node tools/balance.mjs [seed] [hours]` prints a bot game's timeline; `node tools/sweep.mjs [seeds]` prints ending times over several seeds. The playtest pins the pace (the bot completes the collection in 30 to 60 minutes on average).
-- The economy runs away easily: bet, payout and set multipliers compound. After changing a cost, a multiplier or a loot effect, run the sweep before anything else.
+- `node tools/balance.mjs [seed] [minutes]` prints a bot game's timeline; `node tools/sweep.mjs [seeds]` prints ending times over several seeds. The playtest pins the pace (the bot completes the collection in about 40 minutes on average).
+- The economy runs away easily: machine value, PRICE TAGS, sets, FEVER and rare prizes compound, and one lucky legendary can pay for the next machine. After changing a cost, a multiplier or a prize effect, run the sweep before anything else.
+- Crates are priced against the NEXT machine's cost (about a sixtieth), so they stay a real spend.

@@ -1,10 +1,12 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Loot Lever sound check</title>
-<style>body{font:15px sans-serif;background:#1a1030;color:#ffe9a8;padding:20px}button{font-size:14px;margin:3px;padding:6px 10px;border-radius:8px;border:0;background:#ff4fd8;color:#fff;cursor:pointer}h2{margin:14px 0 4px}</style>
+<style>body{font:15px sans-serif;background:#1a1030;color:#ffe9a8;padding:20px}button{font-size:14px;margin:3px;padding:6px 10px;border-radius:8px;border:0;background:#ff4fd8;color:#fff;cursor:pointer}h2{margin:14px 0 4px}input{vertical-align:middle}</style>
 </head><body>
-<!-- Used by tools/audio_check.mjs. To listen: `node tools/serve.mjs . 8080`, open /tools/audio_check.html and click. -->
+<!-- The page behind tools/audio_check.mjs: it renders the game's real sound code offline and measures it, and
+     drives the game's own `audio` on a real AudioContext. To listen by hand: `node tools/serve.mjs . 8080`,
+     open /tools/audio_check.html and click. -->
 <h1>Loot Lever sounds</h1>
-<button id="unlock">Unlock (click first)</button> <button id="music">Music</button> <button id="hot">Meltdown music</button> <span id="state"></span>
+<button id="unlock">Unlock (click first)</button> <button id="music">Music</button> <button id="hot">FEVER music</button> <span id="state"></span>
 <div id="list"></div>
 <script>
 // Count the real-time contexts and record every source start on them: when it was asked for against the clock.
@@ -28,25 +30,67 @@ window.__starts = [];
 <script type="module">
 import { audio, Player, SOUNDS, lenOf, DEFAULT_VOLUME, MUSIC_LEVEL } from '../game/js/audio.js';
 import { seeded, KNEE, CEIL, LIMITS } from '../game/js/audio_engine.js';
-import { BPM, FORM } from '../game/js/audio_music.js';
+import { BPM, FORM, FEVER_TEMPO } from '../game/js/audio_music.js';
+import { Game } from '../game/js/logic.js';
+import { Bot, act as botAct } from '../game/js/bot.js';
+import { CLAW, BOX, RULES } from '../game/js/data.js';
 
 const RATE = 48000;
-const db = (x) => 20 * Math.log10(Math.max(x, 1e-9));
-const fakeGame = (patch = {}) => ({ cols: 5, betIx: 3, melt: { left: 0 }, spin: null, ev: () => 3, ...patch });
+const FPS = 60;
+// A stand-in for the Game where a sound only needs a few of its fields. patch: { sp, fever, claw: {...} }.
+function fakeGame(patch = {}) {
+  const g = {
+    sp: 1, fever: false,
+    claw: { x: 0, z: 0, vx: 0, vz: 0, y: BOX.top, phase: 'ready', held: null, slip: 0, slipAt: 1 },
+    pit: { bodies: [{ uid: 1, x: -2 }, { uid: 2, x: 2 }] },
+    speedMult() { return this.sp; },
+    inFever() { return this.fever; },
+  };
+  return patchGame(g, patch);
+}
+function patchGame(g, patch) {
+  if (!patch) return g;
+  const { claw, ...rest } = patch;
+  Object.assign(g, rest);
+  if (claw) Object.assign(g.claw, claw);
+  return g;
+}
+// A real Game for the scenarios. setup: 'fresh' (a new game) or 'late' (the second machine, AUTO CLAW and TURBO
+// MOTOR maxed, one win from a FEVER).
+function realGame(setup, seed = 7) {
+  if (setup !== 'late') return new Game(seed);
+  const g = Game.fromJSON({
+    machine: 1, fever: RULES.feverNeed - 1, autoOn: true,
+    up: { grip: 22, machine: 1, auto: 5, speed: 10, value: 8, restock: 8, wide: 4, steady: 5, luck: 4, fever: 2, bulk: 1 },
+    loot: { bear: 9, kitty: 5, pup: 3, bunny: 3, hamster: 2, duck: 2, piglet: 1, panda: 1, fish: 2, crab: 1 },
+  }, seed);
+  g.coins = g.cratePrice(1) * 8; // a few crates' worth, whatever crates cost these days
+  return g;
+}
 
 // ----- offline rendering: the real Player on an OfflineAudioContext, driven by a script of timed acts.
-// spec: { seconds, volume, music, linear, seed, game, acts: [[time, kind, a, b]] }
-// kinds: 'ev' (events, game patch), 'ui' (name, arg), 'reveal' (rarity, isNew), 'play' (name, opts), 'game' (patch)
+// spec: { seconds, volume, music, linear, seed, game (patch of the stand-in), acts: [[time, kind, a, b]],
+//         frames: 'player' | 'motor' (call Player.frame, or only Motor.update, 60 times a second; fps overrides the rate),
+//         sim: { setup, bot, from } (a real Game steps 60 times a second from `from`, its events go to handle()) }
+// kinds: 'ev' (events, game patch), 'ui' (name), 'reveal' (rarity, isNew), 'play' (name, opts), 'game' (patch),
+//        'uiplay' (name: as the UI calls audio.play),
+//        'raw' (events, game: handed over exactly as given), 'do' (a bot action on the real game),
+//        'rig' (a patch of the real game's fever or coins)
 async function render(spec) {
   const ctx = new OfflineAudioContext(2, Math.ceil(RATE * spec.seconds), RATE);
   const player = new Player(ctx, { rnd: seeded(spec.seed ?? 7), volume: spec.volume ?? DEFAULT_VOLUME, linear: !!spec.linear });
-  const game = fakeGame(spec.game);
+  const sim = spec.sim ? { game: realGame(spec.sim.setup, spec.sim.seed), bot: spec.sim.bot ? new Bot() : null, next: 0, events: {} } : null;
+  const game = sim ? sim.game : fakeGame(spec.game);
   const act = ([, kind, a, b]) => {
-    if (kind === 'ev') { if (b) Object.assign(game, b); player.handle(a, game); }
-    else if (kind === 'ui') player.ui(a, b);
+    if (kind === 'ev') { if (b) patchGame(game, b); player.handle(a, game); }
+    else if (kind === 'ui') player.ui(a);
     else if (kind === 'reveal') player.reveal(a, b);
     else if (kind === 'play') player.play(a, b || {});
-    else if (kind === 'game') { Object.assign(game, a); player.handle([], game); }
+    else if (kind === 'uiplay') { player.uiLoot = true; player.play(a); } // what audio.play() does
+    else if (kind === 'game') { patchGame(game, a); player.handle([], game); }
+    else if (kind === 'raw') { player.handle(a, b); player.frame(b, 1 / FPS); } // exactly as given, a missing game included
+    else if (kind === 'do') botAct(game, a);
+    else if (kind === 'rig') { if (a.fever) Object.assign(game.fever, a.fever); if (a.coins !== undefined) game.coins = a.coins; }
   };
   // one stop of the render per 128-frame block that has something to do
   const stops = new Map();
@@ -55,16 +99,34 @@ async function render(spec) {
     if (!stops.has(q)) stops.set(q, []);
     stops.get(q).push(fn);
   };
-  let ticks = 0; let steps = 0; let maxLive = 0;
+  let ticks = 0; let steps = 0; let maxLive = 0; let error = '';
   if (spec.music) for (let time = 0; time < spec.seconds; time += 0.07) at(time, () => { ticks += 1; steps += player.tick(); });
   for (const a of spec.acts || []) at(a[0], () => act(a));
+  const fps = spec.fps || FPS;
+  if (sim) {
+    for (let i = Math.round((spec.sim.from || 0) * FPS); i / FPS < spec.seconds - 0.05; i++) {
+      at(i / FPS, () => {
+        const g = sim.game;
+        if (sim.bot && g.time >= sim.next) { const a = sim.bot.decide(g); if (a && botAct(g, a)) sim.next = g.time + 1 / 3; }
+        g.step(1 / FPS);
+        const events = g.events.splice(0);
+        for (const e of events) sim.events[e.type] = (sim.events[e.type] || 0) + 1;
+        player.handle(events, g);
+        player.frame(g, 1 / FPS);
+      });
+    }
+  } else if (spec.frames) {
+    for (let i = 0; i / fps < spec.seconds - 0.02; i++) {
+      at(i / fps + 1e-4, spec.frames === 'motor' ? () => player.motor.update(game, ctx.currentTime) : () => player.frame(game, 1 / fps));
+    }
+  }
   for (const [q, fns] of [...stops].sort((x, y) => x[0] - y[0])) {
-    const run = () => { for (const fn of fns) fn(); maxLive = Math.max(maxLive, player.g.live); };
+    const run = () => { try { for (const fn of fns) fn(); } catch (e) { error = error || String(e && e.stack ? e.stack : e); } maxLive = Math.max(maxLive, player.g.live); }; // a throw must not leave the render suspended
     if (q === 0) { if (spec.music) player.setMusic(true); run(); } else ctx.suspend((q * 128) / RATE).then(() => { run(); ctx.resume(); });
   }
   if (spec.music && !stops.has(0)) player.setMusic(true);
   const buf = await ctx.startRendering();
-  return { buf, player, info: { steps, ticks, peakLive: player.g.peakLive, started: player.g.started, refused: player.g.refused, played: player.stats.played, dropped: player.stats.dropped, liveAtEnd: player.g.live } };
+  return { buf, player, info: { error, steps, ticks, peakLive: player.g.peakLive, started: player.g.started, refused: player.g.refused, played: player.stats.played, dropped: player.stats.dropped, liveAtEnd: player.g.live, events: sim ? sim.events : null } };
 }
 
 // K weighting (ITU-R BS.1770, 48 kHz) and a 200 Hz high pass on top: about what a laptop speaker can play.
@@ -87,7 +149,9 @@ function weigh(x) {
   }
   return y;
 }
-function stats(buf, volume) {
+// probes: [[from, to], ...] (seconds): for each stretch its plain rms, its weighted loudness (dB) and how many
+// times a second the signal (below about 600 Hz) crosses zero: a measure of pitch that needs no FFT.
+function stats(buf, volume, probes) {
   const L = buf.getChannelData(0); const R = buf.getChannelData(1); const n = L.length;
   let peak = 0; let first = -1; let last = -1; let lead = 0; let knee = 0; let flat = 0;
   const leadN = Math.floor(RATE * 0.03);
@@ -112,8 +176,22 @@ function stats(buf, volume) {
   let tail = 0;
   for (let i = Math.max(0, n - Math.floor(RATE * 0.15)); i < n; i++) tail = Math.max(tail, Math.abs(L[i]), Math.abs(R[i]));
   const span = Math.max(1, last - Math.max(0, first) + 1);
+  const probe = (probes || []).map(([from, to]) => {
+    const a = Math.max(0, Math.floor(from * RATE)); const b = Math.min(n, Math.floor(to * RATE));
+    let sq = 0; let w = 0; let zc = 0; let lp = 0; let lp2 = 0; let was = 0;
+    for (let i = a; i < b; i++) {
+      const x = (L[i] + R[i]) / 2;
+      sq += x * x; w += wl[i] * wl[i] + wr[i] * wr[i];
+      lp += 0.075 * (x - lp); lp2 += 0.075 * (lp - lp2); // two poles at about 600 Hz: the motor's own notes, not its hiss
+      const sign = lp2 >= 0 ? 1 : -1;
+      if (was && sign !== was) zc += 1;
+      was = sign;
+    }
+    const len = Math.max(1, b - a);
+    return { rms: Math.sqrt(sq / len), loud: 10 * Math.log10(Math.max(w / len, 1e-12)) - 0.691, zc: (zc * RATE) / len };
+  });
   return {
-    peak, lead, tail,
+    peak, lead, tail, probe,
     onset: first < 0 ? -1 : first / RATE,
     length: last < 0 ? 0 : (last + 1) / RATE,
     loud: 10 * Math.log10(Math.max(best / win, 1e-12)) - 0.691, // the loudest 100 ms, LUFS-like
@@ -126,7 +204,7 @@ async function limiterCost(spec, buf) {
   const lin = (await render({ ...spec, linear: true })).buf;
   let err = 0; let sig = 0; let mixPeak = 0; let worst = 0;
   const v = spec.volume ?? DEFAULT_VOLUME;
-  const win = Math.floor(RATE * 0.5); let e = 0; let s = 0; const es = []; const ss = [];
+  const win = Math.floor(RATE * 0.5); const es = []; const ss = [];
   for (let c = 0; c < 2; c++) {
     const a = buf.getChannelData(c); const b = lin.getChannelData(c);
     for (let i = 0; i < a.length; i++) {
@@ -151,7 +229,7 @@ function wav(buf) {
 // Renders a script and measures it. spec.cost: also measure what the limiter changed. spec.wav: return the audio.
 async function measure(spec) {
   const { buf, info } = await render(spec);
-  const out = { ...stats(buf, spec.volume ?? DEFAULT_VOLUME), ...info };
+  const out = { ...stats(buf, spec.volume ?? DEFAULT_VOLUME, spec.probes), ...info };
   if (spec.cost) Object.assign(out, await limiterCost(spec, buf));
   if (spec.wav) out.wav = wav(buf);
   return out;
@@ -159,18 +237,25 @@ async function measure(spec) {
 
 // ----- live: the game's own `audio` on a real AudioContext
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const UI_NAMES = ['click', 'buy', 'deny', 'tab', 'open', 'close', 'drop'];
+const BIG = [{ type: 'drop', x: 0, z: 0 }, { type: 'land', y: 1 }, { type: 'grab', uid: 1, id: 'bear', c: 0.7, hold: 0.8 }, { type: 'slip', uid: 1, id: 'bear' }, { type: 'release' },
+  { type: 'won', id: 'goldbear', rarity: 'M', value: 9, isNew: true, level: 1, levelUp: true, lucky: true, twin: true, tenth: true, x: -2, z: 2 }, { type: 'spawn', uid: 2, id: 'bear', from: 'crate' },
+  { type: 'crate', machine: 0, n: 3, price: 9, free: 1, drops: [] }, { type: 'upgrade', id: 'auto', level: 1 }, { type: 'unlock', ix: 1 }, { type: 'machine', ix: 1 },
+  { type: 'set', machine: 0, kind: 'full' }, { type: 'fever_start', time: 12, mult: 2 }, { type: 'fever_end', paid: 9 }, { type: 'thud', uid: 2, speed: 12 }, { type: 'miss' }, { type: 'ending' }];
 const live = {
   // nothing may throw, sound or make a context before unlock(); a muted game makes no context even on unlock()
   before() {
     let threw = '';
     try {
-      audio.handle([{ type: 'spin_start', dur: 1.1 }, { type: 'spin_end', tier: 'insane', jackpot: 5 }, { type: 'melt_start' }, { type: 'ending' }], fakeGame());
-      audio.handle(null, null); audio.handle([null, {}, { type: 'nope' }]); audio.handle();
-      for (const n of ['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever', 'bet', 'nonsense', undefined]) audio.ui(n);
+      const g = fakeGame({ claw: { vx: 2, phase: 'down' } });
+      audio.handle(BIG, g); audio.frame(g, 1 / 60); audio.frame(new Game(3), 1 / 60);
+      audio.handle(null, null); audio.handle([null, {}, { type: 'nope' }, { type: 'won' }, { type: 'grab' }, { type: 'thud' }]); audio.handle(); audio.frame(); audio.frame(null, 0); audio.frame({}, 0);
+      for (const n of [...UI_NAMES, 'nonsense', undefined]) audio.ui(n);
       for (const r of ['C', 'U', 'R', 'E', 'L', 'M', 'X', undefined]) audio.reveal(r, true);
-      audio.setVolume(0.5); audio.setVolume('x'); audio.setVolume(DEFAULT_VOLUME); audio.setMusic(false); audio.setMusic(true); audio.play('big');
+      audio.setVolume(0.5); audio.setVolume('x'); audio.setVolume(DEFAULT_VOLUME); audio.setMusic(false); audio.setMusic(true);
+      for (const n of ['set', 'setFull', 'unlock', 'ending', 'nonsense']) audio.play(n);
       const none = window.__ctxCount;
-      audio.setMuted(true); audio.unlock(); audio.ui('click');
+      audio.setMuted(true); audio.unlock(); audio.ui('click'); audio.frame(g, 1 / 60);
       return { threw, contexts: none, contextsMuted: window.__ctxCount, starts: window.__starts.length };
     } catch (e) { return { threw: String(e) }; }
   },
@@ -192,25 +277,86 @@ const live = {
     Object.assign(LIMITS, caps);
     return out;
   },
-  // a flood: five seconds of events far faster than any game sends them
-  async flood(seconds = 4) {
+  // a flood: seconds of events far faster than any game sends them, with the motors running flat out
+  async flood(seconds = 3) {
     const p = audio.debug.player; const g = p.g;
     g.peakLive = 0; const s0 = { ...p.stats }; const started0 = g.started;
-    const game = fakeGame({ cols: 6 });
+    const game = fakeGame({ sp: 3 });
     const t0 = performance.now(); let frames = 0; let slowest = 0;
     while (performance.now() - t0 < seconds * 1000) {
       const f0 = performance.now();
-      const tier = ['none', 'win', 'win', 'big', 'mega', 'insane'][frames % 6];
-      audio.handle([{ type: 'spin_end', tier, total: 9, bet: 1, fires: frames % 3, lucky: frames % 7 ? 0 : 3, refund: frames % 2, jackpot: frames % 50 ? 0 : 9 },
-        { type: 'spin_start', dur: 0.22, free: frames % 9 === 0 }, { type: 'upgrade' }, { type: 'crate', n: [1, 10, 100][frames % 3] },
-        ...(frames % 40 === 0 ? [{ type: 'melt_start' }, { type: 'set', kind: 'full' }, { type: 'crate_unlock' }] : []), ...(frames % 60 === 5 ? [{ type: 'melt_end' }, { type: 'stage' }] : [])], game);
+      const rarity = 'CCUCRUELM'[frames % 9];
+      patchGame(game, { fever: frames % 200 > 150, claw: { vx: frames % 30 < 20 ? 6 : 0, phase: ['ready', 'down', 'close', 'up', 'back', 'release'][Math.floor(frames / 12) % 6], held: frames % 3 ? { uid: 1 } : null, slip: (frames % 60) / 60 } });
+      audio.handle([{ type: 'won', id: 'bear', rarity, value: 9, isNew: frames % 5 === 0, levelUp: frames % 7 === 0, lucky: frames % 4 === 0, twin: frames % 6 === 0, tenth: frames % 10 === 0 },
+        { type: ['drop', 'land', 'grab', 'miss', 'slip', 'release'][frames % 6], c: 0.5, hold: frames % 2 ? 0.7 : 1.4 }, { type: 'thud', uid: 1, speed: 4 + (frames % 10) }, { type: 'spawn', uid: 2, from: ['crate', 'free', 'fever'][frames % 3] },
+        { type: 'upgrade', id: frames % 11 ? 'grip' : 'auto', level: 1 + (frames % 12) }, { type: 'crate', n: frames % 2 ? 1 : 3, free: frames % 4 ? 0 : 1 },
+        ...(frames % 40 === 0 ? [{ type: 'fever_start' }, { type: 'set', kind: 'full' }, { type: 'unlock' }, { type: 'machine' }] : []), ...(frames % 60 === 5 ? [{ type: 'fever_end' }, { type: 'ending' }] : [])], game);
+      audio.frame(game, 1 / 60);
       for (let i = 0; i < 4; i++) audio.reveal('CURELM'[(frames + i) % 6], true);
-      audio.ui(['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever', 'bet'][frames % 8]);
+      audio.ui(UI_NAMES[frames % UI_NAMES.length]);
       slowest = Math.max(slowest, performance.now() - f0);
       frames += 1;
       await sleep(8);
     }
     return { frames, slowest, peakLive: g.peakLive, cap: LIMITS.hard, played: p.stats.played - s0.played, dropped: p.stats.dropped - s0.dropped, started: g.started - started0, refused: g.refused };
+  },
+  // A bot plays `minutes` of a real game, 60 steps a game second and at most 60 times faster than the sound
+  // clock (the Player thins sounds by that clock, so a faster machine would otherwise hear a different game),
+  // and every step's events go to the Player with a frame() after them (straight to the Player: here a throw
+  // is a failure, not swallowed).
+  // Then 2,000 events in one call, twice. Nothing may throw, and the voices stay under the cap.
+  async bot(minutes = 5) {
+    const p = audio.debug.player; const g = p.g;
+    g.peakLive = 0; const s0 = { ...p.stats }; const started0 = g.started;
+    const game = new Game(11); const bot = new Bot();
+    const out = { threw: '', steps: 0, events: 0, slowest: 0 };
+    let next = 0;
+    const ctx = audio.debug.ctx; const clock0 = ctx ? ctx.currentTime : 0; const real0 = performance.now();
+    try {
+      const total = Math.round(minutes * 60 * FPS);
+      for (let i = 0; i < total; i++) {
+        if (game.time >= next) { const a = bot.decide(game); if (a && botAct(game, a)) next = game.time + 1 / 3; }
+        game.step(1 / FPS);
+        const events = game.events.splice(0);
+        out.events += events.length;
+        const f0 = performance.now();
+        p.handle(events, game);
+        p.frame(game, 1 / FPS);
+        out.slowest = Math.max(out.slowest, performance.now() - f0);
+        out.steps += 1;
+        if (i % 600 === 599) {
+          await sleep(0); // let the audio clock and the voices' endings through
+          // wait for the sound clock (a stuck clock may hold the game up for 30 s in all, no more)
+          while (ctx && ctx.currentTime - clock0 < (i + 1) / FPS / 60 && performance.now() - real0 < 30000) await sleep(5);
+        }
+      }
+      out.afterGame = { played: p.stats.played - s0.played, dropped: p.stats.dropped - s0.dropped, peakLive: g.peakLive };
+      const pile = [];
+      for (let i = 0; i < 2000; i++) pile.push({ ...BIG[i % BIG.length], rarity: 'CURELM'[i % 6] });
+      const before = p.stats.played; const nodes = g.started;
+      const f0 = performance.now();
+      p.handle(pile, game); p.frame(game, 1 / FPS);
+      p.handle(pile, game); p.frame(game, 1 / FPS);
+      out.pileMs = performance.now() - f0;
+      out.pilePlayed = p.stats.played - before; out.pileNodes = g.started - nodes;
+    } catch (e) { out.threw = String(e && e.stack ? e.stack : e); }
+    Object.assign(out, { peakLive: g.peakLive, cap: LIMITS.hard, started: g.started - started0, refused: g.refused, coins: game.coins, won: game.stats.won });
+    return out;
+  },
+  // The motors on the real context: they follow frame(), rest when the frames stop coming and when muted.
+  async motors() {
+    const p = audio.debug.player; const m = p.motor;
+    const game = fakeGame({ claw: { vx: CLAW.speed, phase: 'down' } });
+    for (let i = 0; i < 12; i++) { audio.frame(game, 1 / 60); await sleep(16); }
+    const out = { running: [m.rail.gain.value, m.winch.gain.value] };
+    await sleep(700); // no frames: the watchdog rests them
+    out.rested = [m.rail.gain.value, m.winch.gain.value];
+    for (let i = 0; i < 12; i++) { audio.frame(game, 1 / 60); await sleep(16); }
+    out.again = [m.rail.gain.value, m.winch.gain.value];
+    patchGame(game, { claw: { vx: 0, phase: 'ready' } });
+    for (let i = 0; i < 25; i++) { audio.frame(game, 1 / 60); await sleep(16); }
+    out.stopped = [m.rail.gain.value, m.winch.gain.value];
+    return out;
   },
   // after the last sound has rung out every voice must have unplugged itself
   async drained(timeout = 14000) {
@@ -244,10 +390,12 @@ const live = {
     await sleep(600);
     out.resumedSteps = p.music.steps - c;
     // muting puts the context to sleep, un-muting wakes it
-    audio.setMuted(true); window.__starts.length = 0; audio.ui('click'); audio.reveal('M', true); audio.handle([{ type: 'stage' }], fakeGame());
+    const moving = fakeGame({ claw: { vx: 2, phase: 'up' } });
+    audio.setMuted(true); window.__starts.length = 0; audio.ui('click'); audio.reveal('M', true); audio.handle(BIG, moving); audio.frame(moving, 1 / 60);
     out.mutedStarts = window.__starts.length;
     await sleep(700);
     out.mutedState = ctx.state;
+    out.mutedMotor = p.motor.quiet;
     audio.setMuted(false);
     await sleep(300);
     out.unmutedState = ctx.state;
@@ -258,7 +406,7 @@ const live = {
   },
 };
 
-window.check = { measure, live, names: Object.keys(SOUNDS), lens: Object.fromEntries(Object.keys(SOUNDS).map((n) => [n, SOUNDS[n].len instanceof Function ? null : SOUNDS[n].len])), lenOf, KNEE, CEIL, LIMITS, DEFAULT_VOLUME, MUSIC_LEVEL, BPM, bars: FORM.length };
+window.check = { measure, live, names: Object.keys(SOUNDS), lens: Object.fromEntries(Object.keys(SOUNDS).map((n) => [n, SOUNDS[n].len instanceof Function ? null : SOUNDS[n].len])), lenOf, KNEE, CEIL, LIMITS, DEFAULT_VOLUME, MUSIC_LEVEL, BPM, FEVER_TEMPO, bars: FORM.length, CLAW };
 window.audio = audio;
 
 // ----- buttons, for listening by hand
@@ -266,27 +414,42 @@ const list = document.getElementById('list');
 const add = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = () => { audio.unlock(); fn(); }; list.append(b); };
 const head = (text) => { const h = document.createElement('h2'); h.textContent = text; list.append(h); };
 const game = fakeGame();
-const ev = (events, patch) => () => { Object.assign(game, patch || {}); audio.handle(events, game); };
-head('spin');
-for (const dur of [1.1, 0.6, 0.22]) { add(`spin ${dur}s`, ev([{ type: 'spin_start', dur, free: false }])); add(`free spin ${dur}s`, ev([{ type: 'spin_start', dur, free: true }])); }
-head('spin end');
-for (const tier of ['win', 'big', 'mega', 'insane']) add(tier, ev([{ type: 'spin_end', tier, total: 6, bet: 1 }]));
-add('jackpot', ev([{ type: 'spin_end', tier: 'win', total: 6, bet: 1, jackpot: 99 }]));
-add('lucky', ev([{ type: 'spin_end', tier: 'none', lucky: 3 }])); add('refund', ev([{ type: 'spin_end', tier: 'none', refund: 1 }]));
-add('1 FIRE', ev([{ type: 'spin_end', tier: 'none', fires: 1 }])); add('2 FIRE', ev([{ type: 'spin_end', tier: 'none', fires: 2 }]));
-head('events');
-add('melt_start', ev([{ type: 'melt_start' }])); add('melt_more', ev([{ type: 'melt_more' }])); add('melt_end', ev([{ type: 'melt_end' }]));
-add('upgrade', ev([{ type: 'upgrade' }])); add('stage', ev([{ type: 'upgrade' }, { type: 'stage' }]));
-for (const n of [1, 10, 100]) add(`crate x${n}`, ev([{ type: 'crate', n }]));
-add('set', ev([{ type: 'set', kind: 'set' }])); add('full set', ev([{ type: 'set', kind: 'full' }])); add('crate_unlock', ev([{ type: 'crate_unlock' }])); add('ending', ev([{ type: 'ending' }]));
-head('reveal');
+const ev = (events, patch) => () => { patchGame(game, patch); audio.handle(events, game); };
+const won = (rarity, more = {}) => ({ type: 'won', id: 'bear', rarity, value: 5, x: -2, z: 2, ...more });
+head('the claw');
+add('drop', ev([{ type: 'drop' }])); add('land', ev([{ type: 'land' }])); add('grab, dead centre', ev([{ type: 'grab', c: 0.95, hold: 1.6 }])); add('grab, off centre', ev([{ type: 'grab', c: 0.25, hold: 1.1 }]));
+add('grab, too heavy', ev([{ type: 'grab', c: 0.5, hold: 0.7 }])); add('miss', ev([{ type: 'miss' }])); add('slip', ev([{ type: 'slip' }])); add('release', ev([{ type: 'release' }]));
+for (const speed of [4, 8, 14]) add(`thud ${speed}`, ev([{ type: 'thud', uid: 1 + (speed % 2), speed }]));
+head('motors (hold the slider: rail speed; the buttons run the winch for a second)');
+{
+  const slider = document.createElement('input'); slider.type = 'range'; slider.min = 0; slider.max = 3; slider.step = 0.01; slider.value = 0;
+  list.append(slider);
+  let hand = null; // frames for the motors, only once somebody touches these controls (the check sends its own)
+  const frames = () => { if (!hand) hand = setInterval(() => audio.frame(game, 1 / 60), 16); };
+  slider.oninput = () => { audio.unlock(); frames(); patchGame(game, { sp: Math.max(1, Number(slider.value)), claw: { vx: Number(slider.value) * CLAW.speed } }); };
+  slider.onchange = () => { slider.value = 0; patchGame(game, { claw: { vx: 0 } }); };
+  const winch = (phase, held, slip) => () => { frames(); patchGame(game, { claw: { phase, held, slip: 0 } }); const t0 = performance.now(); const id = setInterval(() => { const x = (performance.now() - t0) / 1000; if (slip) game.claw.slip = x; if (x > 1.2) { clearInterval(id); patchGame(game, { claw: { phase: 'back', held: null, slip: 0 } }); setTimeout(() => patchGame(game, { claw: { phase: 'ready' } }), 100); } }, 16); };
+  add('winch down', winch('down', null, false)); add('winch up', winch('up', null, false)); add('winch up, a prize slipping', winch('up', { uid: 1 }, true));
+}
+head('a prize is won');
+for (const r of 'CURELM') add(`won ${r}`, ev([won(r)]));
+add('won C, lucky', ev([won('C', { lucky: true })])); add('won U, twin', ev([won('U', { twin: true })])); add('won R, every tenth', ev([won('R', { tenth: true })]));
+add('won C, new', ev([won('C', { isNew: true })])); add('won U, level up', ev([won('U', { levelUp: true })]));
+head('prizes drop in, the shop');
+for (const from of ['free', 'fever', 'crate']) add(`spawn (${from})`, ev([{ type: 'spawn', uid: 2, from }]));
+add('crate + its 5 prizes', () => { audio.handle([{ type: 'crate', n: 1, free: 0 }], game); for (let i = 0; i < 5; i++) setTimeout(() => audio.handle([{ type: 'spawn', uid: 2, from: 'crate' }], game), 250 + i * 140); });
+add('3 crates + 15 prizes, one free', () => { audio.handle([{ type: 'crate', n: 3, free: 1 }], game); for (let i = 0; i < 15; i++) setTimeout(() => audio.handle([{ type: 'spawn', uid: 2, from: 'crate' }], game), 250 + i * 140); });
+for (const level of [1, 5, 11]) add(`upgrade level ${level}`, ev([{ type: 'upgrade', id: 'grip', level }]));
+add('upgrade AUTO CLAW', ev([{ type: 'upgrade', id: 'auto', level: 1 }])); add('NEXT MACHINE', ev([{ type: 'upgrade', id: 'machine', level: 1 }, { type: 'unlock', ix: 1 }, { type: 'machine', ix: 1 }]));
+add('walk to a machine', ev([{ type: 'machine', ix: 0 }])); add('set', ev([{ type: 'set', kind: 'set' }])); add('full set', ev([{ type: 'set', kind: 'full' }]));
+add('fever_start', ev([{ type: 'fever_start' }], { fever: true })); add('fever_end', ev([{ type: 'fever_end' }], { fever: false })); add('ending', ev([{ type: 'ending' }]));
+head('reveal card');
 for (const r of 'CURELM') { add(r, () => audio.reveal(r, false)); add(`${r} new`, () => audio.reveal(r, true)); }
 head('interface');
-for (const n of ['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever']) add(n, () => audio.ui(n));
-add('bet up', () => audio.ui('bet', 1)); add('bet down', () => audio.ui('bet', -1));
+for (const n of UI_NAMES) add(n, () => audio.ui(n));
 let music = true;
 document.getElementById('unlock').onclick = () => { audio.setMuted(false); audio.unlock(); audio.ui('click'); document.getElementById('state').textContent = live.state(); };
 document.getElementById('music').onclick = () => { audio.unlock(); music = !music; audio.setMusic(music); };
-document.getElementById('hot').onclick = () => { audio.unlock(); game.melt.left = game.melt.left ? 0 : 8; audio.handle([], game); };
+document.getElementById('hot').onclick = () => { audio.unlock(); patchGame(game, { fever: !game.fever }); };
 document.body.dataset.ready = '1';
 </script></body></html>

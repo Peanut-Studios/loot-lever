@@ -1,6 +1,17 @@
 {
-  "tagline": "Pull the lever. Win big. Blow it all on mystery crates.",
+  "tagline": "Grab plush prizes with a real claw. Blow the winnings on mystery crates. Collect all 72.",
   "genre": "simulation",
-  "tags": ["incremental", "idle", "clicker", "slots", "collecting", "casual", "singleplayer", "mouse-only", "gacha", "2d"],
-  "description": "Loot Lever is an incremental slot machine. Pull the lever, stack up coins, then spend the profit on mystery crates stuffed with ridiculous loot. Every piece of loot makes the machine pay more, so you can buy bigger crates with stranger loot.\n\nIt starts as a rusty three-reel bandit and a 1 coin bet. It ends as a six-reel OMEGA MACHINE spitting out quintillions.\n\n## What is in it\n- A slot machine that grows: from 3 reels and 1 row to 6 reels and 4 rows, with thousands of ways to win\n- WILD faces, MELTDOWN free spins with a multiplier, and a JACKPOT pot that every spin feeds\n- 13 upgrades: bigger bets, a bigger machine, auto spin, faster reels, juicier payouts and more\n- 6 kinds of mystery crate and 84 loot to collect, from a lone sock to a pocket black hole\n- Six rarities, including mythics at 1 in 2,000, with honest odds shown for every crate\n- Loot that changes the rules: every 7th spin pays triple, dead spins refund the bet, WILD counts double\n- Set bonuses: collect a crate's set and every payout is multiplied\n- Your progress is saved, and the machine keeps earning while you are away\n\n## How to play\n- Click the lever or SPIN, or press Space\n- Spend coins on upgrades (left) and crates (right)\n- Collect 7 different loot from a crate to unlock the next one\n- Collect all 78 regular loot to finish. The mythics are for the truly lucky\n\nPlay money only. No purchases, no ads."
+  "tags": [
+    "incremental",
+    "idle",
+    "clicker",
+    "physics",
+    "collecting",
+    "3d",
+    "cute",
+    "arcade",
+    "casual",
+    "singleplayer"
+  ],
+  "description": "Loot Lever is a claw machine incremental. A glass box full of round, squishy plush prizes, a three-pronged claw on a cable, and real physics: prizes pile up, roll, slip out of a weak grip and tumble down the chute.\n\nEvery prize you win pays coins. Spend them on a stronger claw, on new machines, and on mystery crates that tip five surprise prizes into the machine. Crates are the only way to the epic, legendary and mythic ones.\n\n## What is in it\n- A real claw machine in 3D: click a prize and the claw goes for it, or steer it yourself\n- Grip against weight: a centred grab holds, a sloppy one slips. Lucky drops that roll into the chute count too\n- 6 machines with their own prizes: Fluffy Friends, Deep Sea Snuggles, Midnight Snacks, Haunted Hugs, Cosmic Cuddles and Legends Only\n- 72 plush prizes to collect in six rarities, each with a small permanent bonus that grows with every copy\n- Mystery crates with honest odds shown for every prize, mythics at 1 in 2,000\n- 12 upgrades: iron grip, turbo motor, a bigger claw, a steadier cable, and an AUTO CLAW that plays by itself\n- FEVER: fill the meter for a stronger, faster claw, double pay and a rain of free prizes\n- Set bonuses for every machine, and six mythics for the truly lucky\n- Your progress is saved, and the machine keeps earning while you are away\n\n## How to play\n- Click a prize to send the claw, or use the arrow keys (or WASD) and Space to drop. C changes the camera\n- Prizes that fall down the chute are yours\n- Buy upgrades on the right, crates and new machines on the left\n- Collect 7 of a machine's 11 regular prizes to open the next machine\n- Collect all 66 regular prizes to finish. The mythics are the long chase\n\nIt runs light: the machine only draws when something moves. Play money only. No purchases, no ads."
 }

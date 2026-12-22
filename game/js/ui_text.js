@@ -1,43 +1,47 @@
-// What things do, in plain words and numbers: loot effects, upgrade lines, tooltips.
+// What things do, in plain words and numbers: prize effects, upgrade lines and the tooltips.
 import {
-  SYMBOLS, SYMBOL_BY_ID, WILD, STAGES, RULES, BETS, UPGRADE_BY_ID, RARITIES, RARITY_BY_ID, LUCK_WEIGHT,
-  CRATES, LOOT_BY_ID, REGULAR_PER_CRATE, TOTAL_REGULAR, fmt, trim,
+  RULES, UPGRADE_BY_ID, RARITIES, RARITY_BY_ID, LUCK_WEIGHT, MACHINES, PRIZES, PRIZE_BY_ID, REGULAR_PER_MACHINE,
+  prizeWeight, fmt, trim,
 } from './data.js';
-import { fireChance, copiesFor } from './logic.js';
-import { esc, short, mult, pct, oneIn, coin, money } from './ui_dom.js';
+import { copiesFor } from './logic.js';
+import { esc, coin, nice, money, price, mult, pct, oneIn } from './ui_dom.js';
 
-const SYM_W = SYMBOLS.reduce((a, s) => a + s.w, 0);
-const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const num = (n) => (n < 100 ? trim(n, n < 10 ? 2 : 1) : fmt(n));
+const row = (label, value, c = '') => `<span class="tip-row ${c}"><i>${label}</i><em>${value}</em></span>`;
+export const HOLD = {
+  solid: { word: 'SOLID', text: 'Holds even when the grab is off centre.' },
+  tricky: { word: 'TRICKY', text: 'Holds only when the claw comes down right on the middle.' },
+  heavy: { word: 'HEAVY', text: 'Too heavy for this claw: it will slide out. IRON GRIP fixes that.' },
+};
 
-// ---------------------------------------------------------------- loot
-// The effect of `loot` at `lv` (1 or more), as one plain sentence.
-export function lootEffect(l, lv = 1) {
-  const v = l.v * lv;
-  switch (l.kind) {
-    case 'pay': return `All payouts +${fmt(v)}%`;
-    case 'sym': return `${SYMBOL_BY_ID[l.sym].name} pays +${fmt(v)}%`;
-    case 'wild': return `WILD lands ${v}% more often`;
-    case 'fire': return `FIRE lands ${v}% more often`;
-    case 'speed': return `Spins ${v}% faster`;
-    case 'pot': return `JACKPOT pot fills ${v}% faster`;
-    case 'luck': return `Rare loot ${v}% more likely, legendary and mythic ${v * 2}%`;
-    case 'discount': return `Crates cost ${trim((1 - (1 - l.v / 100) ** lv) * 100, 1)}% less`;
-    case 'twin': return `${v}% chance of a bonus copy in every crate`;
-    case 'offline': return `The machine earns ${v}% more while you are away`;
-    case 'fuse': return `A MELTDOWN lasts ${plural(v, 'more spin')}`;
-    case 'heat': return `MELTDOWN multiplier +${v}`;
-    case 'meltx': return `MELTDOWN multiplier x${l.v + lv - 1}`;
-    case 'seventh': return `Every 7th spin pays x${l.v + lv - 1}`;
-    case 'refund': return 'A spin that wins nothing gives the bet back';
-    case 'wild2': return 'Every WILD counts as 2 symbols';
-    case 'mega': return `ALL payouts x${l.v + lv - 1}`;
+// ---------------------------------------------------------------- prizes
+// The effect of owning `p` at level `lv` (1 or more), as one short line. logic.js recalc() is the truth.
+export function effectText(p, lv = 1) {
+  lv = Math.max(1, lv);
+  const n = trim(p.v * lv, 1);
+  switch (p.kind) {
+    case 'pay': return `All prizes pay +${n}%`;
+    case 'own': return `${nice(MACHINES[p.tier].name)} prizes pay +${n}%`;
+    case 'grip': return `Claw grip +${n}%`;
+    case 'speed': return `The claw is ${n}% faster`;
+    case 'luck': return `Luck +${n}: legendaries ${trim(p.v * lv * LUCK_WEIGHT.L * 100, 1)}% more likely`;
+    case 'discount': return `Crates cost ${n}% less`;
+    case 'fever': return `FEVER fills ${n}% faster`;
+    case 'offline': return `Away pay +${n}%`;
+    case 'twin': return `${n}% chance a prize pays twice`;
+    case 'wide': return `The claw is ${n}% wider`;
+    case 'magnet': return `Prizes lean into the claw: every grab ${Math.round((p.v + lv / 20) * 100)}% better centred`;
+    case 'tenth': return `Every 10th prize pays x${p.v + lv - 1}`;
+    case 'refund': return `${p.v + 2 * (lv - 1)}% chance a crate is on the house`;
+    case 'feverx': return `FEVER multiplier +${p.v + lv - 1}`;
+    case 'mega': return `ALL prizes pay x${p.v + lv - 1}`;
     default: return '';
   }
 }
-// "copy 3 of 4 to level 3", or the max level note.
+// "3 of 4 copies to level 3", or the max level note.
 export function copyLine(copies, level) {
-  if (level >= RULES.maxLootLevel) return `MAX LEVEL · ${fmt(copies)} copies`;
-  return `copy ${copies} of ${copiesFor(level + 1)} to level ${level + 1}`;
+  if (level >= RULES.maxLootLevel) return `Max level · ${fmt(copies)} copies`;
+  return `${copies} of ${copiesFor(level + 1)} copies to level ${level + 1}`;
 }
 // 0..1: how far the copies are toward the next level.
 export function levelProgress(copies, level) {
@@ -45,164 +49,191 @@ export function levelProgress(copies, level) {
   const a = copiesFor(level); const b = copiesFor(level + 1);
   return Math.max(0, Math.min(1, (copies - a) / (b - a)));
 }
+export const setLabel = (n) => (n >= REGULAR_PER_MACHINE ? `FULL SET x${trim(RULES.fullMult)}` : n >= RULES.setNeed ? `SET x${trim(RULES.setMult)}` : '');
+// Where a prize you do not own comes from.
+export const sourceLine = (p) => (RARITY_BY_ID[p.rarity].free > 0 ? 'Falls in for free, and comes in crates' : 'Only comes out of crates');
 
-export function lootTip(g, id) {
-  const l = LOOT_BY_ID[id];
-  const r = RARITY_BY_ID[l.rarity];
-  const crate = CRATES[l.tier];
-  const head = `<span class="tip-rar" style="color:${r.color}">${r.name}</span> · ${esc(crate.set)}`;
+// The tooltip of a prize: on a collection card, or (`inPit`) of one lying in the machine.
+export function prizeTip(g, id, inPit = false) {
+  const p = PRIZE_BY_ID[id];
+  const r = RARITY_BY_ID[p.rarity];
+  const m = MACHINES[p.tier];
   const copies = g.loot[id] || 0;
-  if (!copies) {
-    const pool = crate.loot.filter((x) => x.rarity === l.rarity).length;
-    const p = g.chances()[l.rarity] / pool;
-    return `<b class="tip-h">???</b>${head}<br>Hides in the <u>${esc(crate.name)}</u>.<br>Chance in one crate: <em>${pct(p)}</em> (${oneIn(p)})`;
-  }
   const lv = g.level(id);
-  const now = lootEffect(l, lv);
-  const next = lv < RULES.maxLootLevel ? lootEffect(l, lv + 1) : now;
-  return `<b class="tip-h" style="color:${r.color}">${esc(l.name)}</b>${head}<br>`
-    + `<span class="tip-row"><i>Lv ${lv}</i><em>${now}</em></span>`
-    + (next !== now ? `<span class="tip-row dim"><i>Lv ${lv + 1}</i><span>${next}</span></span>` : '')
-    + `<span class="tip-sub">${copyLine(copies, lv)}</span>`
-    + `<q>${esc(l.flavor)}</q>`;
+  const head = `<span class="tip-rar" style="color:${r.color}">${r.name}</span><span class="tip-rar">&nbsp;·&nbsp;${m.name}</span><br>`;
+  if (!copies && !inPit) {
+    const one = g.chances('crate')[p.rarity] / m.prizes.filter((x) => x.rarity === p.rarity).length;
+    return `<b class="tip-h">???</b>${head}${sourceLine(p)}.${row('One crate prize is this', `${pct(one)} · ${oneIn(one)}`)}`;
+  }
+  const hold = g.holdWord(p);
+  let out = `<b class="tip-h" style="color:${r.color}">${esc(p.name)}</b>${head}`
+    + row('Pays', `${coin}${money(g.valueOf(p))}`)
+    + row('For this claw', `<span class="hold-${hold}">${HOLD[hold].word}</span>`)
+    + row('Weighs', `${num(prizeWeight(p))} · your grip ${num(g.grip())}`, 'dim');
+  if (!copies) return `${out}<span class="tip-sep">NOT IN YOUR COLLECTION YET</span>${row('Owning it', effectText(p, 1))}<q>${esc(p.flavor)}</q>`;
+  out += `<span class="tip-sep">YOURS: LEVEL ${lv} · ${copyLine(copies, lv).toUpperCase()}</span>${row(`Lv ${lv}`, effectText(p, lv))}`;
+  if (lv < RULES.maxLootLevel) out += row(`Lv ${lv + 1}`, effectText(p, lv + 1), 'dim');
+  return `${out}<q>${esc(p.flavor)}</q>`;
 }
 
 // ---------------------------------------------------------------- upgrades
 // The chance of each rarity with `pts` luck points (the same sum as Game.chances()).
-function chancesAt(pts) {
+function chancesAt(pts, key = 'chance') {
   const out = {};
-  let rest = 1;
-  for (const r of RARITIES) {
-    if (r.id === 'C') continue;
-    out[r.id] = r.chance * (1 + LUCK_WEIGHT[r.id] * pts);
-    rest -= out[r.id];
-  }
-  if (rest < 0.1) { const k = 0.9 / (1 - rest); for (const id of Object.keys(out)) out[id] *= k; rest = 0.1; }
-  out.C = rest;
+  let rare = 0;
+  for (const r of RARITIES) if (r.id !== 'C') { out[r.id] = r[key] * (1 + LUCK_WEIGHT[r.id] * pts); rare += out[r.id]; }
+  if (rare > 0.9) { for (const id of Object.keys(out)) out[id] *= 0.9 / rare; rare = 0.9; }
+  out.C = 1 - rare;
   return out;
+}
+// Why the next machine is still locked, as one line ('' when only coins are missing).
+export function lockLine(g, long = true) {
+  const why = g.blocked('machine');
+  const at = g.up.machine;
+  if (why === 'set') {
+    return long ? `Needs ${RULES.setNeed} of ${REGULAR_PER_MACHINE} ${nice(MACHINES[at].name)} prizes (${g.setOf(at)}/${RULES.setNeed})`
+      : `Needs ${RULES.setNeed} of ${REGULAR_PER_MACHINE} prizes (${g.setOf(at)}/${RULES.setNeed})`;
+  }
+  if (why === 'grip') return `Needs IRON GRIP level ${g.gripNeeded(at + 1)}`;
+  return '';
 }
 
 // What the next level of upgrade `u` does: { fx: one short line, more: an extra tooltip line or '' }.
 export function upgradeInfo(g, u) {
   const lv = g.up[u.id];
   const max = lv >= u.max;
-  const step = (a, b, tail = '') => (max ? `${a}${tail}` : `${a} → ${b}${tail}`);
+  const step = (a, b) => (max ? `${a}` : `${a} → ${b}`);
   switch (u.id) {
-    case 'limit': return { fx: step(`Bet limit ${short(BETS[lv])}`, short(BETS[Math.min(lv + 1, u.max)])), more: 'A bigger bet wins bigger, in step.' };
-    case 'stage': {
-      const a = STAGES[lv]; const b = STAGES[Math.min(lv + 1, u.max)];
-      return {
-        fx: step(`${a.cols}x${a.rows}`, `${b.cols}x${b.rows}`, ' reels'),
-        more: max ? `${a.name}: ${fmt(a.rows ** a.cols)} ways.` : `${b.name}: ${fmt(b.rows ** b.cols)} ways to win, and it returns x${trim(b.rtp)} instead of x${trim(a.rtp)}.`,
-      };
+    case 'grip': {
+      const f = (n) => RULES.grip * u.per ** n * (1 + g.b.grip / 100);
+      const solid = RULES.holdBase + (1 - RULES.holdBase) * 0.55;
+      return { fx: `Grip ${step(num(f(lv)), num(f(lv + 1)))}`, more: `SOLID up to a weight of ${num(f(lv) * solid)}${max ? '' : ` (next: ${num(f(lv + 1) * solid)})`}. The prizes of each new machine weigh 3 times more.` };
     }
-    case 'auto': return { fx: 'The lever pulls itself', more: 'Also needed to earn while you are away.' };
-    case 'speed': {
-      const t = (n) => Math.max(RULES.minSpinTime, (RULES.spinTime * (1 - u.per) ** n) / (1 + g.b.speed / 100));
-      const fast = t(lv) <= RULES.minSpinTime + 1e-9;
-      return { fx: max || fast ? `Spin ${t(lv).toFixed(2)}s${fast ? ' (fastest)' : ''}` : `Spin ${t(lv).toFixed(2)}s → ${t(lv + 1).toFixed(2)}s`, more: `No spin is shorter than ${RULES.minSpinTime}s.` };
+    case 'machine': {
+      if (max) return { fx: 'All 6 machines are open', more: '' };
+      const a = MACHINES[lv]; const b = MACHINES[lv + 1];
+      return { fx: lockLine(g) || `Opens ${nice(b.name)}`, more: `${b.prizes.length} new prizes that pay ${fmt(b.value / a.value)} times more and weigh ${trim(b.weight / a.weight)} times more.` };
     }
-    case 'juice': return { fx: max ? `All payouts ${mult(u.per ** lv)}` : `All payouts x${trim(u.per)}`, more: `From this upgrade so far: ${mult(u.per ** lv)}.` };
-    case 'wild': {
-      const p = (n) => { const w = (WILD.w + n * u.per) * (1 + g.b.wild / 100); return w / (SYM_W + w + g.fireW); };
-      return { fx: step(`WILD cells ${pct(p(lv))}`, pct(p(lv + 1))), more: 'The share of cells on reels 2 and up that land WILD.' };
+    case 'auto': {
+      const cm = (n) => Math.round(RULES.autoAim[n] * 100);
+      const more = 'It goes for the prize worth the most that it can hold, and new prizes first. Also needed for away pay.';
+      if (lv === 0) return { fx: 'The claw plays by itself', more };
+      return { fx: `Aims off by ${step(`${cm(lv)} cm`, `${cm(lv + 1)} cm`)}`, more: `${more} Every level also thinks faster.` };
     }
-    case 'fire': {
-      const w = (n) => g.stage.fire * (1 + n * u.per) * (1 + g.b.fire / 100);
-      const p = (n) => w(n) / (SYM_W + g.wildW + w(n));
-      const m = (n) => oneIn(fireChance(g.stage, g.wildW, w(n)));
-      return { fx: step(`FIRE cells ${pct(p(lv))}`, pct(p(lv + 1))), more: max ? `A MELTDOWN starts ${m(lv)} spins.` : `A MELTDOWN starts ${m(lv)} spins now, ${m(lv + 1)} after.` };
+    case 'speed': return { fx: `Speed ${step(mult(1 + u.per * lv), mult(1 + u.per * (lv + 1)))}`, more: 'The rail, the winch and the fingers.' };
+    case 'value': return { fx: `Prizes pay ${step(mult(u.per ** lv), mult(u.per ** (lv + 1)))}`, more: '' };
+    case 'restock': {
+      const t = (n) => `${trim(RULES.trickleEvery * u.per ** n, 1)}s`;
+      const cap = (n) => RULES.trickleCap + n;
+      return { fx: `Free one every ${step(t(lv), t(lv + 1))}`, more: `He keeps going until ${cap(lv)} prizes are inside${max ? '' : ` (next: ${cap(lv + 1)})`}.` };
     }
-    case 'fuse': return { fx: step(`Meltdown ${g.meltSpins()}`, g.meltSpins() + u.per, ' spins'), more: '' };
-    case 'heat': return { fx: step(`Meltdown ${mult(g.meltMult())}`, mult((RULES.meltMult + (lv + 1) * u.per + g.b.heat) * g.b.meltx)), more: 'Every win of a MELTDOWN is multiplied by it.' };
-    case 'pot': {
-      const f = (n) => `${trim(RULES.potFeed * (1 + n * u.per + g.b.pot / 100) * 100, 1)}%`;
-      return { fx: step(`Pot feed ${f(lv)}`, f(lv + 1)), more: 'The share of every bet that goes into the JACKPOT pot.' };
+    case 'wide': return { fx: `Claw width ${step(`+${Math.round(u.per * lv * 100)}%`, `+${Math.round(u.per * (lv + 1) * 100)}%`)}`, more: 'A wider claw catches prizes further from its middle.' };
+    case 'steady': {
+      const k = (n) => `${Math.round((1 - u.per * n * 0.6) * 100)}%`;
+      return { fx: `Swing ${step(k(lv), k(lv + 1))}`, more: 'The claw swings less when the rail brakes, and settles faster. A swinging claw holds worse.' };
     }
     case 'luck': {
-      const base = g.b.luck / 5;
-      const a = chancesAt(base + lv * u.per); const b = chancesAt(base + (lv + 1) * u.per);
-      const row = (id) => `<span class="tip-row"><i style="color:${RARITY_BY_ID[id].color}">${RARITY_BY_ID[id].name}</i><span>${max ? pct(a[id]) : `${pct(a[id])} → ${pct(b[id])}`}</span></span>`;
-      return { fx: step(`Legendary ${pct(a.L)}`, pct(b.L)), more: `The chance of one crate:${['R', 'E', 'L', 'M'].map(row).join('')}` };
+      const a = chancesAt(g.luckPoints()); const b = chancesAt(g.luckPoints() + u.per);
+      const rows = ['R', 'E', 'L', 'M'].map((id) => row(`<span style="color:${RARITY_BY_ID[id].color}">${RARITY_BY_ID[id].name}</span>`, max ? pct(a[id]) : `${pct(a[id])} → ${pct(b[id])}`)).join('');
+      return { fx: `Legendary ${step(pct(a.L), pct(b.L))}`, more: `The chance of one crate prize:${rows}` };
     }
-    case 'bulk': return { fx: lv === 0 ? 'Open 10 crates at once' : lv === 1 ? 'Open 100 crates at once' : 'Opens 1, 10 or 100', more: 'Every crate is still rolled one by one.' };
+    case 'fever': {
+      const f = (n) => `${RULES.feverTime + 2 * n}s ${mult(RULES.feverMult + 0.5 * n + g.b.feverx)}`;
+      return { fx: step(f(lv), f(lv + 1)), more: 'How long a FEVER lasts and what it multiplies every prize by.' };
+    }
+    case 'bulk': return { fx: max ? 'Buys 1 or 3 crates' : 'Buy 3 crates at once', more: 'Fifteen prizes in one go. The machine must have room for them.' };
     case 'offline': {
-      const r = (n) => `${Math.round((RULES.offlineRate + n * u.per) * 100)}%`;
-      return { fx: step(`Away pay ${r(lv)}`, r(lv + 1)), more: `The share of the machine's rate it earns while the game is closed, up to ${RULES.offlineCap / 3600} hours. Needs AUTO SPIN.` };
+      const r = (n) => pct((RULES.offlineRate + u.per * n) * (1 + g.b.offline / 100));
+      return { fx: `Away pay ${step(r(lv), r(lv + 1))}`, more: `The share of what the machine was making that it pays while the game is closed, for up to ${RULES.offlineCap / 3600} hours. Needs AUTO CLAW.` };
     }
-    default: return { fx: u.desc, more: '' };
+    default: return { fx: u.text, more: '' };
   }
 }
 export function upgradeTip(g, id) {
   const u = UPGRADE_BY_ID[id];
   const lv = g.up[id];
+  const max = lv >= u.max;
   const info = upgradeInfo(g, u);
   const cost = g.upgradeCost(id);
-  return `<b class="tip-h">${u.name}</b><span class="tip-rar">${lv >= u.max ? 'MAX LEVEL' : `Level ${lv} of ${u.max}`}</span><br>${esc(u.desc)}`
-    + `<span class="tip-row"><i>${lv >= u.max ? 'Now' : 'Next'}</i><em>${info.fx}</em></span>`
+  return `<b class="tip-h">${u.name}</b><span class="tip-rar">${max ? 'MAX LEVEL' : `Level ${lv} of ${u.max}`}</span><br>`
+    + row(max ? 'Now' : 'Next', info.fx)
     + (info.more ? `<span class="tip-sub">${info.more}</span>` : '')
-    + (lv >= u.max ? '' : `<span class="tip-cost">${coin}${fmt(cost)}${g.coins >= cost ? '' : ` <i>(${fmt(cost - g.coins)} to go)</i>`}</span>`);
+    + (max ? '' : `<span class="tip-cost">${coin}${price(cost)}${g.coins >= cost ? '' : ` <i>(${price(cost - g.coins)} to go)</i>`}</span>`);
 }
 
-// ---------------------------------------------------------------- crates
-export function setLabel(kind) { return kind === 'full' ? `FULL SET x${RULES.setFullMult}` : kind === 'set' ? `SET x${RULES.setSmallMult}` : ''; }
-
-export function crateTip(g, t) {
-  const c = CRATES[t];
-  if (!g.crateUnlocked(t)) {
-    const prev = CRATES[t - 1];
-    return `<b class="tip-h">${c.name}</b><span class="tip-rar">LOCKED</span><br>Collect <em>${RULES.unlockNeed} different loot</em> from the <u>${prev.name}</u> to unlock it (${Math.min(g.distinct(t - 1), RULES.unlockNeed)} of ${RULES.unlockNeed}).<br>Inside: the ${REGULAR_PER_CRATE + 1} loot of ${esc(c.set)}.`;
-  }
-  const ch = g.chances();
-  const st = g.crates[c.id];
-  const rows = RARITIES.map((r) => `<span class="tip-row"><i style="color:${r.color}">${r.name}</i><span><em>${pct(ch[r.id])}</em>${ch[r.id] < 0.05 ? ` · ${oneIn(ch[r.id])}` : ''}</span></span>`).join('');
-  const n = g.distinct(t);
-  const kind = g.setOf(t);
-  const setLine = kind === 'full' ? `<em>FULL SET: all payouts x${RULES.setFullMult}</em>`
-    : kind === 'set' ? `<em>SET: all payouts x${RULES.setSmallMult}</em>. All ${REGULAR_PER_CRATE}: x${RULES.setFullMult}`
-      : `${RULES.setSmall} different: payouts x${RULES.setSmallMult}. All ${REGULAR_PER_CRATE}: x${RULES.setFullMult}`;
-  return `<b class="tip-h">${c.name}</b><span class="tip-rar">${esc(c.set)} · ${n} of ${REGULAR_PER_CRATE}</span><br>${setLine}`
-    + `<span class="tip-sep">ODDS OF ONE CRATE</span>${rows}`
-    + `<span class="tip-sub">A LEGENDARY is certain in ${plural(Math.max(1, RULES.legendPity - st.dryL), 'more crate')}, a MYTHIC in ${fmt(Math.max(1, RULES.mythicPity - st.dryM))}.</span>`
-    + `<span class="tip-sub">Opened: ${fmt(st.bought)}. Next one: ${fmt(g.cratePrice(t, 1))} coins.</span>`;
-}
-
-// ---------------------------------------------------------------- top bar
-// What the whole collection does now, as short chips: [{ label, value, tip }]
-export function collectionSummary(g) {
-  const b = g.b;
-  const out = [];
-  const all = b.sets * b.mega * (1 + b.pay / 100);
-  out.push({ label: 'ALL PAYOUTS', value: mult(all), hot: true, tip: `<b class="tip-h">ALL PAYOUTS ${mult(all)}</b><span class="tip-row"><i>Sets</i><em>${mult(b.sets)}</em></span><span class="tip-row"><i>Mythics, The Milky Way</i><em>${mult(b.mega)}</em></span><span class="tip-row"><i>Other loot</i><em>+${fmt(b.pay)}%</em></span>` });
-  const sets = CRATES.map((_, t) => g.setOf(t));
-  const nSet = sets.filter((s) => s === 'set').length; const nFull = sets.filter((s) => s === 'full').length;
-  out.push({ label: 'SETS', value: [nSet ? `${nSet} SET${nSet > 1 ? 'S' : ''}` : '', nFull ? `${nFull} FULL` : ''].filter(Boolean).join(' · ') || 'NONE YET', tip: `${RULES.setSmall} different loot of a crate: x${RULES.setSmallMult}. All ${REGULAR_PER_CRATE}: x${RULES.setFullMult}.` });
-  if (b.speed) out.push({ label: 'SPEED', value: `+${b.speed}%` });
-  if (b.luck) out.push({ label: 'RARE LOOT', value: `+${b.luck}%` });
-  if (b.discount < 1) out.push({ label: 'CRATES', value: `-${trim((1 - b.discount) * 100, 1)}%` });
-  if (b.twin) out.push({ label: 'BONUS COPY', value: `${b.twin}%` });
-  if (b.wild) out.push({ label: 'WILD', value: `+${b.wild}%` });
-  if (b.fire) out.push({ label: 'FIRE', value: `+${b.fire}%` });
-  if (b.pot) out.push({ label: 'POT', value: `+${b.pot}%` });
-  if (b.offline) out.push({ label: 'AWAY PAY', value: `+${b.offline}%` });
+// ---------------------------------------------------------------- machines and crates
+export function machineTip(g, ix) {
+  const m = MACHINES[ix];
+  const open = ix < g.unlocked();
+  const n = g.setOf(ix);
+  let out = `<b class="tip-h">${m.name}</b><span class="tip-rar">${esc(m.series)} · machine ${ix + 1} of ${MACHINES.length}</span><br>`
+    + row('Prizes pay', `${mult(m.value)} the first machine`) + row('Prizes weigh', mult(m.weight));
+  if (open) {
+    out += `<span class="tip-sep">YOUR SET: ${n} OF ${REGULAR_PER_MACHINE}</span>`
+      + row(`${RULES.setNeed} different`, `all prizes pay x${trim(RULES.setMult)}`, n >= RULES.setNeed ? '' : 'dim')
+      + row(`All ${REGULAR_PER_MACHINE}`, `x${trim(RULES.fullMult)} instead`, n >= REGULAR_PER_MACHINE ? '' : 'dim')
+      + `<span class="tip-sub">${ix === g.machine ? 'You are playing here.' : 'Click to walk over. Every machine keeps its pile.'}</span>`;
+  } else if (ix === g.unlocked()) {
+    const prev = MACHINES[ix - 1];
+    const need = g.gripNeeded(ix);
+    const tick = (ok) => (ok ? '<u>✓</u>' : '✗');
+    out += '<span class="tip-sep">TO OPEN IT</span>'
+      + row(`${tick(g.setOf(ix - 1) >= RULES.setNeed)} ${RULES.setNeed} of ${REGULAR_PER_MACHINE} ${nice(prev.name)} prizes`, `${Math.min(g.setOf(ix - 1), RULES.setNeed)}/${RULES.setNeed}`)
+      + row(`${tick(g.up.grip >= need)} IRON GRIP level ${need}`, `now ${g.up.grip}`)
+      + row(`${tick(g.coins >= m.cost)} Coins`, `${coin}${price(m.cost)}`);
+  } else out += `<span class="tip-sub">Opens after ${nice(MACHINES[ix - 1].name)}, for ${price(m.cost)} coins.</span>`;
   return out;
 }
-
-export function lootChipTip(g) {
-  const myth = CRATES.reduce((n, c) => n + (g.owned(c.loot[c.loot.length - 1].id) ? 1 : 0), 0);
-  const b = g.b;
-  return `<b class="tip-h">YOUR LOOT</b><span class="tip-rar">click to open the collection</span><br>`
-    + `<span class="tip-row"><i>Regular loot</i><em>${g.distinctAll()} of ${TOTAL_REGULAR}</em></span>`
-    + `<span class="tip-row"><i>Mythics</i><em>${myth} of ${CRATES.length}</em></span>`
-    + `<span class="tip-row"><i>All payouts</i><em>${mult(b.sets * b.mega * (1 + b.pay / 100))}</em></span>`;
+export function pityTip(g) {
+  const left = (dry, cap) => fmt(Math.max(1, cap - dry));
+  return '<b class="tip-h">ONE CRATE PRIZE</b><span class="tip-rar">every prize is rolled by itself</span><br>'
+    + 'These are the chances of each of the 5 prizes in a crate. Luck moves them; nothing else does.'
+    + `<span class="tip-sep">AND ON TOP OF THE ODDS</span>A LEGENDARY is certain within <em>${left(g.crates.dryL, RULES.legendPity)}</em> more crate prizes, a MYTHIC within <em>${left(g.crates.dryM, RULES.mythicPity)}</em>.`;
 }
+export function fillTip(g) {
+  return `<b class="tip-h">${g.inside()} OF ${RULES.capacity} PRIZES</b><br>A crate needs room for its ${RULES.crateSize} prizes.`
+    + `<span class="tip-sub">The PRIZE GUY drops a free one every ${trim(g.trickleEvery(), 1)}s while fewer than ${g.trickleCap()} are inside.</span>`;
+}
+export function feverTip(g) {
+  return '<b class="tip-h">FEVER</b><br>Every prize you win fills the meter; rarer ones fill more.'
+    + row('When it is full', `${g.feverTime()}s of ${mult(g.feverMult())} pay`)
+    + '<span class="tip-sub">Plus a stronger, faster claw and a rain of free prizes.</span>';
+}
+export const holdTip = () => `<b class="tip-h">CAN THE CLAW HOLD IT?</b>${Object.entries(HOLD).map(([k, h]) => `<span class="tip-row wrap"><i class="hold-${k}">${h.word}</i><span>${h.text}</span></span>`).join('')}`;
 
-export function machineTip(g) {
-  const s = g.stage;
-  return `<b class="tip-h">${s.name}</b><span class="tip-rar">${s.cols} reels x ${s.rows} ${s.rows === 1 ? 'row' : 'rows'}</span><br>`
-    + `${s.rows === 1 ? 'One line.' : `${fmt(s.rows ** s.cols)} ways to win.`} A run of ${s.minRun} or more reels from the left pays.`
-    + `<span class="tip-row"><i>Average return</i><em>${mult(g.ev())} the bet</em></span>`
-    + `<span class="tip-row"><i>One spin</i><em>${g.spinTime().toFixed(2)}s</em></span>`
-    + `<span class="tip-row"><i>MELTDOWN</i><em>${oneIn(g.meltChance())} spins</em></span>`
-    + `<span class="tip-row"><i>JACKPOT pot</i><em>${money(g.pot)}</em></span>`;
+// ---------------------------------------------------------------- the whole collection
+export const mythicsOwned = (g) => PRIZES.reduce((n, p) => n + (p.rarity === 'M' && g.owned(p.id) ? 1 : 0), 0);
+// What all owned prizes add up to, as short chips: [{ label, value, hot }]
+export function collectionSummary(g) {
+  const b = g.b;
+  const out = [{ label: 'ALL PRIZES PAY', value: mult(b.sets * b.mega * (1 + b.pay / 100)), hot: true }];
+  const add = (on, label, value) => { if (on) out.push({ label, value }); };
+  add(b.sets > 1, 'FROM SETS', mult(b.sets));
+  add(b.grip, 'GRIP', `+${trim(b.grip, 1)}%`);
+  add(b.speed, 'SPEED', `+${trim(b.speed, 1)}%`);
+  add(b.wide, 'CLAW WIDTH', `+${trim(b.wide, 1)}%`);
+  add(b.luck, 'LUCK', `+${trim(b.luck, 1)}`);
+  add(b.discount, 'CRATES', `-${trim(b.discount, 1)}%`);
+  add(b.refund, 'FREE CRATE', `${trim(b.refund, 1)}%`);
+  add(b.twin, 'PAYS TWICE', `${trim(b.twin, 1)}%`);
+  add(b.tenth > 1, 'EVERY 10TH', mult(b.tenth));
+  add(b.fever, 'FEVER FILL', `+${trim(b.fever, 1)}%`);
+  add(b.feverx, 'FEVER', `+x${trim(b.feverx)}`);
+  add(b.magnet, 'MAGNET', `+${Math.round(b.magnet * 100)}%`);
+  add(b.offline, 'AWAY PAY', `+${trim(b.offline, 1)}%`);
+  return out;
+}
+export function lootChipTip(g) {
+  const b = g.b;
+  return '<b class="tip-h">YOUR PRIZES</b><span class="tip-rar">click to open the collection</span><br>'
+    + row('Regular prizes', `${g.distinct()} of ${PRIZES.length - MACHINES.length}`)
+    + row('Mythics', `${mythicsOwned(g)} of ${MACHINES.length}`)
+    + row('All prizes pay', mult(b.sets * b.mega * (1 + b.pay / 100)));
+}
+export function coinsTip(g) {
+  return '<b class="tip-h">COINS</b><span class="tip-rar">play money</span><br>'
+    + row('Won so far', money(g.lifetime)) + row('Biggest prize', money(g.stats.biggest));
+}
+export function rateTip(g) {
+  return `<b class="tip-h">COINS PER SECOND</b><br>What the machine has been paying lately.${g.up.auto ? '' : '<span class="tip-sub">AUTO CLAW keeps it going while you watch.</span>'}`;
 }

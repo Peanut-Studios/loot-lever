@@ -9,7 +9,7 @@ echo "== template leftovers (the sample game must not ship as this game)"
 node tools/check_sample.mjs
 
 echo "== syntax"
-for f in game/js/*.js tests/*.mjs tools/*.mjs; do node --check "$f"; done
+for f in game/js/*.js game/js/looks/*.js tests/*.mjs tools/*.mjs; do node --check "$f"; done
 
 echo "== playtest (rules + bot runs)"
 node tests/playtest.mjs

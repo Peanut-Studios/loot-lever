@@ -3,9 +3,9 @@
 // BaseAudioContext, so tools/audio_check.mjs renders the same code in an OfflineAudioContext.
 //
 // Mix (nothing in it delays the signal: no look-ahead compressor, the limiter is a wave shaper):
-//   small sounds -> lo bus \
-//   celebrations -> hi bus  +-> mix -> soft clipper (ceiling 0.98) -> out (volume, mute) -> speakers
-//   music        -> mu bus /         (every sound also feeds a short bright plate reverb)
+//   small sounds, motors -> lo bus \
+//   celebrations         -> hi bus  +-> mix -> soft clipper (ceiling 0.98) -> out (volume, mute) -> speakers
+//   music                -> mu bus /         (every sound also feeds a short bright plate reverb)
 // A celebration ducks the music and the small sounds with scheduled gain ramps (no detector, no delay).
 // Every voice fades to zero before its source stops, then unplugs itself: no clicks, no leaks.
 

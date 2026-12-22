@@ -1,16 +1,18 @@
-// Loot Lever: the background groove. A light casino-lounge funk in C at 108 BPM, written as rules instead of a
-// fixed tape: 32 bars of changes (A A B A), a bass that picks a new pattern every bar, electric piano stabs,
-// bongos and a vibraphone that noodles over the chord, so an hour of it never repeats exactly.
-// In a MELTDOWN the same tune gains a driving layer (four on the floor, offbeat hats, a pumping octave bass and
-// organ stabs) from the very next sixteenth and drops it again when the machine cools: no jump in tempo or key.
+// Loot Lever: the background groove. A light arcade funk in C at 112 BPM, written as rules instead of a fixed
+// tape: 32 bars of changes (A A B A), a bass that picks a new pattern every bar, electric piano stabs, bongos,
+// a chip-tune lead that noodles over the chord and a quiet arpeggio in the B part, so an hour of it never
+// repeats exactly and it stays out of the machine's way.
+// In a FEVER the same tune speeds up (x1.12) and gains a driving layer (four on the floor, offbeat hats, a
+// pumping octave bass and organ stabs) from the very next sixteenth, and drops both again when it is over.
 // scheduleMusic() books the sixteenths that start before `until`; the caller calls it from a timer, a little ahead.
 import { mtof, seeded } from './audio_engine.js';
 
-export const BPM = 108;
+export const BPM = 112;
+export const FEVER_TEMPO = 1.12; // how much faster the groove runs in a FEVER
 const STEP = 60 / BPM / 4; // one sixteenth
 const SWING = 0.16; // odd sixteenths come this share of a step late
 
-// name: [bass root (MIDI), electric piano voicing, tones the vibraphone and the win chimes may use]
+// name: [bass root (MIDI), electric piano voicing, tones the lead and the win chimes may use]
 const CH = {
   Cmaj9: [36, [52, 55, 59, 62], [72, 74, 76, 79, 81, 83]],
   Am9: [33, [55, 59, 60, 64], [72, 74, 76, 79, 81, 83]],
@@ -27,7 +29,7 @@ const CH = {
 const A = ['Cmaj9', 'Am9', 'Dm9', 'G13', 'Em7', 'A7', 'Dm9', 'G13'];
 const B = ['Fmaj9', 'Fm6', 'Em7', 'A7', 'Dm9', 'G13', 'C69', ['Gm7', 'C9']];
 const A2 = ['Cmaj9', 'Am9', 'Dm9', 'G13', 'Em7', 'A7', ['Dm9', 'G13'], 'C69'];
-export const FORM = [...A, ...A, ...B, ...A2]; // 32 bars, about 71 seconds
+export const FORM = [...A, ...A, ...B, ...A2]; // 32 bars, about 69 seconds
 
 // Bass patterns for one bar: [step, what, length in steps]. what: 0 root, 7 fifth, 12 octave, 'ap' a
 // half-step approach to the next bar's root.
@@ -54,7 +56,7 @@ const chordAt = (bar, step) => {
   return CH[Array.isArray(c) ? c[step < 8 ? 0 : 1] : c];
 };
 
-function note(k, s, t, step, hot) {
+function note(k, s, t, step, hot, sixteenth) {
   const r = s.rnd;
   const chord = chordAt(s.bar, step);
   const [root, voicing, tones] = chord;
@@ -64,9 +66,9 @@ function note(k, s, t, step, hot) {
   if (step === 0) {
     s.bass = BASS[Math.floor(r() * BASS.length)];
     s.comp = COMP[Math.floor(r() * COMP.length)];
-    if (s.bar % 2 === 0) s.phrase = r() < 0.7; // the vibraphone plays in two-bar phrases, and rests in some
+    if (s.bar % 2 === 0) s.phrase = r() < 0.7; // the lead plays in two-bar phrases, and rests in some
   }
-  const len = (n) => n * STEP;
+  const len = (n) => n * sixteenth;
 
   // ----- drums
   if (hot) {
@@ -131,7 +133,13 @@ function note(k, s, t, step, hot) {
     for (const m of voicing.slice(-3)) k.tone(t, mtof(m + 12), { type: 'square', lp: 2200, a: 0.004, hold: 0.05, d: 0.07, g: 0.075, rev: 0.2, pan: 0.3 });
   }
 
-  // ----- vibraphone: a random walk over the chord's tones, mostly on the eighths
+  // ----- the arcade's own voice: a quiet square arpeggio up the chord through the B part (and all through a FEVER)
+  if ((hot || (s.bar >= 16 && s.bar < 24 && !thin)) && step % 2 === 0) {
+    const m = voicing[(step / 2) % voicing.length] + 12 + (step % 8 >= 4 ? 12 : 0);
+    k.tone(t, mtof(m), { type: 'square', lp: 2600, a: 0.003, d: 0.07, g: hot ? 0.04 : 0.028, rev: 0.2, pan: step % 4 ? 0.45 : -0.45 });
+  }
+
+  // ----- the lead, a chip-tune pluck with a little bell on it: a random walk over the chord's tones, mostly on the eighths
   if (s.phrase && !(s.bar % 2 === 1 && step > 9)) {
     const p = step % 4 === 0 ? 0.42 : step % 2 === 0 ? 0.3 : 0.07;
     if (r() < p) {
@@ -139,23 +147,27 @@ function note(k, s, t, step, hot) {
       if (s.mel + jump < 0 || s.mel + jump > 11) jump = -jump;
       s.mel = Math.max(0, Math.min(11, s.mel + jump));
       const m = tones[s.mel % 6] + 12 * Math.floor(s.mel / 6);
-      k.fm(t, mtof(m), { ratio: 4, idx: 0.9, idxEnd: 0.1, a: 0.003, d: 0.75, g: 0.14, rev: 0.4, pan: (m - 80) / 24 });
+      const pan = (m - 80) / 24;
+      k.tone(t, mtof(m), { type: 'triangle', a: 0.003, d: 0.3, g: 0.13, rev: 0.35, pan });
+      k.tone(t, mtof(m), { type: 'square', lp: 3200, lp2: 900, lpGlide: 0.12, a: 0.003, d: 0.14, g: 0.035, rev: 0.3, pan });
+      k.fm(t, mtof(m + 12), { ratio: 4, idx: 0.8, idxEnd: 0.1, a: 0.003, d: 0.45, g: 0.05, rev: 0.4, pan });
     }
   }
 }
 const CH_ROOT = (bar) => chordAt(bar, 0)[0];
 
-// Books every sixteenth that starts before `until`. hot: a meltdown is on. Returns how many steps it booked.
+// Books every sixteenth that starts before `until`. hot: a FEVER is on. Returns how many steps it booked.
 // When the clock has run away (the timer slept, the tab was hidden) it rejoins at `now` instead of catching up,
 // so there is never a burst of late notes.
 export function scheduleMusic(k, s, now, until, hot) {
   if (s.next < now - 0.02) s.next = now + 0.04;
   let n = 0;
   while (s.next < until && n < 16) {
-    const swing = s.step % 2 ? STEP * SWING * (hot ? 0.4 : 1) : 0;
-    note(k, s, s.next + swing, s.step, hot);
+    const sixteenth = hot ? STEP / FEVER_TEMPO : STEP;
+    const swing = s.step % 2 ? sixteenth * SWING * (hot ? 0.4 : 1) : 0;
+    note(k, s, s.next + swing, s.step, hot, sixteenth);
     s.hot = hot;
-    s.next += STEP;
+    s.next += sixteenth;
     s.steps += 1;
     n += 1;
     if (++s.step === 16) {

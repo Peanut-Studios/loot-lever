@@ -1,93 +1,190 @@
-// Renders the machine in set states (tools/scene_demo.html) to PNG files in build/scene/,
-// so the art can be looked at without playing to each state.
-// Usage: node tools/scene_shots.mjs [name filter] [--dpr=2] [--full]
-//   node tools/scene_shots.mjs            every shot
-//   node tools/scene_shots.mjs melt       only the shots with "melt" in their name
-//   --full                                 the whole 1280x800 page (backdrop and all), not just the stage panel
+// Pictures of the 3D machine in every state, to look at after a scene change, plus its cost:
+//   node tools/scene_shots.mjs [name ...]     (no names: everything; names pick shots, e.g. "machine_0 top grab")
+// Writes build/scene/<name>.png and prints draw calls, triangles and whether the scene goes idle.
+// It drives tools/scene_demo.html (the machine without the page) with time moved by hand, so the
+// pictures do not depend on how fast this computer draws (a build machine has no GPU).
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { serve } from './serve.mjs';
+import { MACHINES } from '../game/js/data.js';
 
 const { chromium } = createRequire(import.meta.url)('playwright');
-const args = process.argv.slice(2);
-const filter = args.find((a) => !a.startsWith('--')) || '';
-const dpr = Number((args.find((a) => a.startsWith('--dpr=')) || '--dpr=2').slice(6));
-const full = args.includes('--full');
-
-const shots = [];
-for (let s = 0; s < 6; s++) shots.push([`idle_${s}`, `stage=${s}&state=calm`]);
-for (const s of [0, 3, 5]) shots.push([`spin_${s}`, `stage=${s}&state=spin`]);
-shots.push(
-  ['spin_fast_5', 'stage=5&state=spin&dur=0.22&at=0.1'],
-  ['win_0', 'stage=0&state=win'],
-  ['win_2', 'stage=2&state=win'],
-  ['win_5', 'stage=5&state=win'],
-  ['big_1', 'stage=1&state=big'],
-  ['big_3', 'stage=3&state=big'],
-  ['mega_4', 'stage=4&state=mega'],
-  ['insane_5', 'stage=5&state=insane'],
-  ['insane_0', 'stage=0&state=insane'],
-  ['jackpot_2', 'stage=2&state=jackpot'],
-  ['jackpot_5', 'stage=5&state=jackpot'],
-  ['lucky_3', 'stage=3&state=lucky'],
-  ['refund_1', 'stage=1&state=refund'],
-  ['meltstart_3', 'stage=3&state=meltstart'],
-  ['melt_0', 'stage=0&state=melt'],
-  ['melt_2', 'stage=2&state=melt'],
-  ['melt_5', 'stage=5&state=melt'],
-  ['meltmore_4', 'stage=4&state=meltmore'],
-  ['meltend_3', 'stage=3&state=meltend'],
-  ['stage_3', 'stage=3&state=stage'],
-  ['small_idle_0', 'stage=0&state=calm&w=480&h=300'],
-  ['small_idle_5', 'stage=5&state=calm&w=480&h=300'],
-  ['small_big_3', 'stage=3&state=big&w=480&h=300'],
-  ['small_melt_5', 'stage=5&state=melt&w=480&h=300'],
-  ['small_jackpot_1', 'stage=1&state=jackpot&w=480&h=300'],
-  ['wide_idle_4', 'stage=4&state=calm&w=1000&h=480'],
-  ['nogl_idle_2', 'stage=2&state=calm&nogl=1'],
-  ['mood_big', 'stage=1&state=calm&mood=big&at=3'],
-  ['mood_melt', 'stage=1&state=calm&mood=melt&at=3'],
-);
+const OUT = 'build/scene';
+const want = process.argv.slice(2);
+const wanted = (name) => !want.length || want.some((w) => name.startsWith(w) || w.startsWith(name));
+fs.mkdirSync(OUT, { recursive: true });
+if (!want.length) for (const f of fs.readdirSync(OUT)) if (f.endsWith('.png')) fs.unlinkSync(`${OUT}/${f}`); // old pictures
 
 const server = await serve('.');
-const base = `http://127.0.0.1:${server.address().port}/tools/scene_demo.html`;
-const browser = await chromium.launch();
-const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: dpr });
-fs.mkdirSync('build/scene', { recursive: true });
-let failed = 0;
-for (const [name, query] of shots) {
-  if (filter && !name.includes(filter)) continue;
-  const page = await context.newPage();
-  const problems = [];
-  page.on('pageerror', (e) => problems.push(String(e)));
-  page.on('console', (m) => { if (m.type() === 'error') problems.push(m.text()); });
-  await page.goto(`${base}?${query}&info=0`);
-  await page.waitForSelector('body[data-ready="1"]', { timeout: 60000 });
-  const file = `build/scene/${name}.png`;
-  if (full || name.startsWith('mood_') || name.startsWith('nogl_')) await page.screenshot({ path: file });
-  else {
-    const box = await page.locator('#panel').boundingBox();
-    const pad = 24;
-    await page.screenshot({ path: file, clip: { x: Math.max(0, box.x - pad), y: Math.max(0, box.y - pad), width: Math.min(1280, box.width + pad * 2), height: Math.min(800, box.height + pad * 2) } });
+const url = `http://127.0.0.1:${server.address().port}/tools/scene_demo.html`;
+const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+let failed = false;
+const fail = (what) => { console.error(`FAIL ${what}`); failed = true; };
+
+async function open(w, h, query = 'manual=1&seed=7') {
+  const page = await browser.newPage({ viewport: { width: w, height: h } });
+  page.on('pageerror', (e) => fail(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') fail(m.text()); });
+  await page.goto(`${url}?${query}`);
+  await page.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+  return page;
+}
+// Draws one frame now and saves the picture. Returns the cost of that frame.
+async function shot(page, name) {
+  const stats = await page.evaluate(() => { window.demo.scene.settle(); return window.demo.scene.stats(); });
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await page.screenshot({ path: `${OUT}/${name}.png` });
+  console.log(`${OUT}/${name}.png  ${stats.calls} calls, ${stats.triangles} triangles`);
+  return stats;
+}
+const run = (page, fn, arg) => page.evaluate(fn, arg);
+
+// ---------------------------------------------------------------- the stage of the game page (640 x 650)
+const page = await open(640, 650);
+let full = null;
+for (let i = 0; i < MACHINES.length; i++) {
+  const name = `machine_${i}_${MACHINES[i].id}`;
+  if (!wanted(name)) continue;
+  await run(page, (ix) => { window.demo.machine(ix); window.demo.fill(34); window.demo.view('front'); window.demo.advance(1); }, i);
+  const s = await shot(page, name);
+  if (!full || s.calls > full.calls) full = { ...s, name };
+}
+if (wanted('top')) {
+  await run(page, () => { window.demo.machine(0); window.demo.fill(34); window.demo.game.aimAt(0.6, -0.4); window.demo.view('top'); window.demo.advance(2.5); });
+  await shot(page, 'top');
+  await run(page, () => { window.demo.view('front'); window.demo.advance(1); });
+}
+if (wanted('aim')) {
+  // the claw over a prize, ready: reticle, light and ring
+  await run(page, () => { const d = window.demo; d.machine(0); d.fill(22); d.auto(0); const t = d.game.pickTarget(); d.game.aimAt(t.x + 0.1, t.z, false); d.advance(3); });
+  await shot(page, 'aim');
+}
+if (wanted('grab')) {
+  await run(page, () => {
+    const d = window.demo; d.machine(0); d.fill(22); d.auto(0); d.grip(8); d.grab();
+    for (let i = 0; i < 600 && !(d.game.claw.held && d.game.claw.phase === 'up' && d.game.claw.y > 2.3); i++) d.advance(1 / 30);
+  });
+  await shot(page, 'grab');
+  await run(page, () => { const d = window.demo; for (let i = 0; i < 600 && d.game.claw.phase !== 'back'; i++) d.advance(1 / 30); d.advance(0.45); });
+  await shot(page, 'carry');
+  await run(page, () => { const d = window.demo; for (let i = 0; i < 600 && !d.game.events.length && d.game.claw.phase !== 'ready'; i++) d.advance(1 / 30); d.advance(0.3); });
+  await shot(page, 'win_common');
+}
+if (wanted('crate')) {
+  await run(page, () => { const d = window.demo; d.machine(1); d.fill(12); d.auto(0); d.advance(0.5); d.crate(1); d.advance(0.62); });
+  await shot(page, 'crate');
+  await run(page, () => window.demo.advance(0.5));
+  await shot(page, 'crate_pouring');
+}
+if (wanted('free')) {
+  await run(page, () => { const d = window.demo; d.machine(0); d.fill(6); d.auto(0); for (let i = 0; i < 900 && !d.game.pit.bodies.some((b) => b.y > 2.6); i++) d.advance(1 / 30); d.advance(0.1); });
+  await shot(page, 'free_prize');
+}
+if (wanted('win')) {
+  for (const [r, wait] of [['E', 0.35], ['L', 0.4], ['M', 0.7]]) {
+    await run(page, ([rar, w]) => { const d = window.demo; d.machine(0); d.fill(26); d.auto(0); d.advance(0.6); d.win(rar); d.advance(w); }, [r, wait]);
+    await shot(page, `win_${{ E: 'epic', L: 'legendary', M: 'mythic' }[r]}`);
   }
-  if (problems.length) { failed++; console.error(`${name}: ${problems.join(' | ')}`); } else console.log(`saved ${file}`);
-  await page.close();
+  await run(page, () => window.demo.advance(1.1));
+  await shot(page, 'win_mythic_later');
+}
+if (wanted('fever')) {
+  await run(page, () => { const d = window.demo; d.machine(2); d.fill(24); d.auto(5); d.grip(40); d.fever(); d.advance(1.3); });
+  await shot(page, 'fever');
+}
+if (wanted('lite')) {
+  await run(page, () => { const d = window.demo; d.machine(0); d.fill(34); d.scene.setLite(true); d.advance(0.5); });
+  const s = await shot(page, 'lite');
+  console.log(`lite mode: ${s.calls} calls, ${s.triangles} triangles (no shadow pass)`);
+  await run(page, () => window.demo.scene.setLite(false));
+}
+await page.close();
+
+// ---------------------------------------------------------------- other shapes of stage
+for (const [w, h] of [[1280, 720], [900, 1600]]) {
+  const name = `size_${w}x${h}`;
+  if (!wanted('size') && !wanted(name)) continue;
+  const p = await open(w, h);
+  await run(p, () => { const d = window.demo; d.machine(3); d.fill(34); d.advance(0.5); });
+  await shot(p, name);
+  await run(p, () => { const d = window.demo; d.view('top'); d.advance(1); });
+  await shot(p, `${name}_top`);
+  await p.close();
 }
 
-// the soak: hundreds of fast auto spins, no script errors, nothing piling up
-if (!filter || 'soak'.includes(filter)) {
-  const page = await context.newPage();
-  const problems = [];
-  page.on('pageerror', (e) => problems.push(String(e)));
-  page.on('console', (m) => { if (m.type() === 'error') problems.push(m.text()); });
-  await page.goto(`${base}?stage=5&state=soak&spins=600`);
-  await page.waitForSelector('body[data-ready="1"]', { timeout: 300000 });
-  const soak = await page.evaluate(() => window.__soak);
-  console.log('soak', JSON.stringify(soak));
-  if (problems.length || !soak || soak.maxParts > 360) { failed++; console.error(`soak: ${problems.join(' | ')}`); }
-  await page.screenshot({ path: 'build/scene/soak_end.png' });
-  await page.close();
+// ---------------------------------------------------------------- the pointer
+if (wanted('pick')) {
+  const p = await open(640, 650);
+  const out = await run(p, () => {
+    const d = window.demo; const s = d.scene; const res = {};
+    d.machine(0); d.fill(34); d.auto(0); d.advance(0.5);
+    for (const v of ['front', 'top']) {
+      d.view(v); d.advance(1);
+      // a click on the middle of every prize must point at that prize or at one in front of it, inside the box
+      let own = 0; let other = 0; let bad = 0;
+      for (const b of d.game.pit.bodies) {
+        const at = s.project(b.x, b.y, b.z);
+        const hit = at && s.prizeAt(at.x, at.y); const spot = at && s.pick(at.x, at.y);
+        if (!hit || !spot || Math.abs(spot.x - hit.x) > 1e-6 || Math.abs(spot.z - hit.z) > 1e-6) bad++; else if (hit === b) own++; else other++;
+      }
+      // the floor: a click on an empty spot comes back near that spot
+      const f = s.project(2.6, 0.5, 2.2); const fp = s.pick(f.x, f.y);
+      // outside: the room, the deck, the corner of the picture
+      const deck = s.project(1.2, -0.3, 3.6);
+      res[v] = { own, other, bad, floor: fp && Math.hypot(fp.x - 2.6, fp.z - 2.2) < 0.6, outside: [s.pick(2, 2), s.pick(deck.x, deck.y), s.pick(-50, -50), s.prizeAt(2, 2)].every((x) => x === null) };
+    }
+    return res;
+  });
+  for (const v of ['front', 'top']) {
+    const o = out[v];
+    console.log(`pick (${v} view): ${o.own} prizes hit in the middle, ${o.other} hidden behind another, ${o.bad} wrong; floor ${o.floor ? 'ok' : 'WRONG'}, outside ${o.outside ? 'null' : 'NOT null'}`);
+    if (o.bad || !o.floor || !o.outside || o.own < 10) fail(`pick is off in the ${v} view`);
+  }
+  await p.close();
 }
+
+// ---------------------------------------------------------------- cost
+if (full) {
+  console.log(`the costliest full machine (${full.name}, 34 prizes, shadow pass included): ${full.calls} draw calls, ${full.triangles} triangles`);
+  if (full.calls >= 150) fail(`${full.calls} draw calls with a full machine (the aim is under 150)`);
+  if (full.triangles >= 400000) fail(`${full.triangles} triangles with a full machine (the aim is under 400K)`);
+}
+if (wanted('idle')) {
+  // the real frame loop: one grab with AUTO off, then nothing may be drawn any more
+  const p = await open(480, 480, 'seed=7');
+  await run(p, () => { const d = window.demo; d.machine(0); d.fill(34); d.auto(0); d.grip(8); d.grab(); });
+  const t0 = Date.now();
+  await p.waitForFunction(() => !window.demo.moving(), null, { timeout: 120000, polling: 250 });
+  const moved = await run(p, () => window.demo.scene.stats().frames);
+  // the cable swings out and the last effects end; then the frame count must stand still
+  const t1 = Date.now();
+  let a = moved; let calm = 0;
+  while (calm < 4 && Date.now() - t1 < 30000) { await p.waitForTimeout(500); const f = await run(p, () => window.demo.scene.stats().frames); calm = f === a ? calm + 1 : 0; a = f; }
+  const settled = (Date.now() - t1) / 1000 - 2;
+  await p.waitForTimeout(3000);
+  const b = await run(p, () => window.demo.scene.stats().frames);
+  console.log(`idle: the grab took ${((t1 - t0) / 1000).toFixed(1)} s and ${moved} frames; the scene drew ${a - moved} more frames and fell asleep ${settled.toFixed(1)} s after the last prize came to rest; then ${b - a} frames in 3 s`);
+  if (calm < 4 || b !== a) fail(`the scene kept drawing at rest (${b - a} frames in 3 s)`);
+  // the frame cap: draw() asked as fast as possible may render only `fps` times a second (rendering itself is
+  // swapped for a counter here: without a GPU a real frame takes far longer than a sixtieth of a second)
+  const cap = await run(p, () => {
+    const s = window.demo.scene; const out = {};
+    const real = s.render;
+    s.render = function fake(now) { this.lastAt = now; this.dirty = false; this.frames++; };
+    for (const fps of [60, 30]) {
+      s.setFps(fps);
+      const f0 = s.stats().frames; const t = performance.now(); let asked = 0;
+      while (performance.now() - t < 500) { s.dirty = true; s.draw(); asked++; }
+      out[fps] = { frames: s.stats().frames - f0, asked };
+    }
+    s.setFps(60); s.render = real;
+    return out;
+  });
+  console.log(`frame cap: asked ${cap[60].asked} times in half a second, drew ${cap[60].frames} at 60 and ${cap[30].frames} at 30 frames a second`);
+  if (cap[60].frames > 32 || cap[30].frames > 17) fail('draw() rendered more often than the frame cap');
+  await p.close();
+}
+
 await browser.close();
 server.close();
-if (failed) { console.error(`${failed} shot(s) had errors`); process.exitCode = 1; } else console.log('scene shots done');
+if (failed) process.exit(1);

@@ -1,274 +1,241 @@
 // Loot Lever: every number, name and table of the game. Pure data, no DOM.
-// `art` is the Fluent Emoji name a sprite is imported from (tools/import_art.py);
-// the sprite file is game/assets/sprites/<id>.png.
+// The game is a claw machine: prizes are balls of plush with real physics (physics.js),
+// the claw grabs them (logic.js), the plush itself is modelled in code (plush.js, looks.js).
 
-export const SAVE_KEY = 'loot-lever.save.v1';
+export const SAVE_KEY = 'loot-lever.save.v2'; // v1 was the slot machine: those saves are left alone
 
-// ---------------------------------------------------------------- reel symbols
-// `w` is the chance weight of one reel cell. `share` is the part (in %) of all payouts that
-// comes from that symbol: logic.js works out each machine's pay table from it, so rare
-// symbols pay a fortune on the big machines.
-export const SYMBOLS = [
-  { id: 'cherry', name: 'Cherries', art: 'Cherries', w: 20, share: 20 },
-  { id: 'lemon', name: 'Lemon', art: 'Lemon', w: 18, share: 17 },
-  { id: 'grapes', name: 'Grapes', art: 'Grapes', w: 15, share: 14 },
-  { id: 'melon', name: 'Melon', art: 'Watermelon', w: 13, share: 12 },
-  { id: 'bell', name: 'Bell', art: 'Bell', w: 9, share: 10 },
-  { id: 'clover', name: 'Clover', art: 'Four leaf clover', w: 7, share: 9 },
-  { id: 'gem', name: 'Gem', art: 'Gem stone', w: 5, share: 7 },
-  { id: 'crown', name: 'Crown', art: 'Crown', w: 3.5, share: 6 },
-  { id: 'seven', name: 'Lucky 7', art: null, w: 2.5, share: 5 }, // drawn by tools/import_art.py
-];
-// WILD stands in for any symbol but never lands on the first reel.
-export const WILD = { id: 'wild', name: 'WILD', art: 'Zany face', w: 4 };
-// 3 or more FIRE anywhere start a MELTDOWN (free spins with a multiplier).
-export const FIRE = { id: 'fire', name: 'FIRE', art: 'Fire', w: 4 }; // each stage has its own FIRE weight (STAGES[].fire)
-export const SYMBOL_BY_ID = Object.fromEntries([...SYMBOLS, WILD, FIRE].map((s) => [s.id, s]));
-
-// A run of `k` matching reels from the left pays the symbol's value * LEN_PAY[k] * ways.
-export const LEN_PAY = { 2: 1, 3: 4, 4: 12, 5: 40, 6: 150 };
-
-// ---------------------------------------------------------------- the machine
-// The machine grows. `rtp` is the average return of one coin bet at that size
-// before any bonus: logic.js scales the pay table of each stage to hit it.
-export const STAGES = [
-  { id: 'bandit', name: 'RUSTY BANDIT', cols: 3, rows: 1, minRun: 2, rtp: 2.5, fire: 4, cost: 0 },
-  { id: 'triple', name: 'TRIPLE DECKER', cols: 3, rows: 3, minRun: 3, rtp: 2.8, fire: 4.7, cost: 300 },
-  { id: 'wide', name: 'WIDE LOAD', cols: 4, rows: 3, minRun: 3, rtp: 3.1, fire: 3.4, cost: 300e3 },
-  { id: 'mega', name: 'MEGA MACHINE', cols: 5, rows: 3, minRun: 3, rtp: 3.6, fire: 2.7, cost: 300e6 },
-  { id: 'giga', name: 'GIGA MACHINE', cols: 5, rows: 4, minRun: 3, rtp: 4.2, fire: 2.0, cost: 300e9 },
-  { id: 'omega', name: 'OMEGA MACHINE', cols: 6, rows: 4, minRun: 3, rtp: 5, fire: 1.6, cost: 300e12 },
-];
-
-export const RULES = {
-  startCoins: 30,
-  spinTime: 1.1, // seconds for one spin before upgrades
-  minSpinTime: 0.22,
-  autoGap: 0.12, // pause between automatic spins
-  fireNeed: 3,
-  meltSpins: 8,
-  meltMult: 3,
-  meltExtraPerFire: 2, // extra free spins for each FIRE past the third
-  meltRetrigger: 4, // free spins added by 3 FIRE during a meltdown
-  potFeed: 0.25, // share of every bet that goes into the JACKPOT pot
-  potSeed: 10, // the pot restarts at this many bets
-  winTiers: [ // win compared with the average win of a spin
-    { id: 'insane', at: 50 },
-    { id: 'mega', at: 15 },
-    { id: 'big', at: 4 },
-  ],
-  offlineRate: 0.25,
-  offlineCap: 8 * 3600,
-  legendPity: 60, // a LEGENDARY is certain within this many crates of one kind
-  mythicPity: 1500,
-  steepCrates: 60, // a crate's price climbs by its `growth` for this many crates, then by `slowGrowth`
-  slowGrowth: 1.012,
-  setSmall: 7, // different loot of one crate for the SET bonus
-  setSmallMult: 1.5,
-  setFullMult: 3, // all 13 regular loot of one crate
-  unlockNeed: 7, // different loot of a crate that unlock the next crate
-  maxLootLevel: 8, // copies double per level: 1, 2, 4, 8 ...
-  bulk: [1, 10, 100],
+// ---------------------------------------------------------------- the machine (metres)
+// x runs left to right, z from the back (-) to the glass at the front (+), y is up. The floor is y = 0.
+// The chute is the hole in the front left corner, fenced off by two low walls.
+export const BOX = {
+  w: 6, d: 5, // inside of the glass box: x in [-3, 3], z in [-2.5, 2.5]
+  top: 3.7, // height of the claw's head when it is all the way up
+  chute: { x0: -3, x1: -1.25, z0: 0.85, z1: 2.5, wall: 0.95, thick: 0.12 }, // the hole and the height of its fence
+  home: { x: -2.15, z: 1.7 }, // where the claw rests and lets go: above the chute
+  hatch: { x0: -0.6, x1: 2.4, z0: -2.0, z1: 0.2, y: 3.3 }, // new prizes fall in here
+  reach: 0.45, // the claw's rail stops this far from the glass
 };
 
-// Bets: 1, 2, 5, 10, 20, 50 ... The TABLE LIMIT upgrade unlocks the next one.
-export const BETS = [];
-for (let e = 0; e <= 9; e++) for (const m of [1, 2, 5]) BETS.push(m * 10 ** e);
-export const LIMIT_COST = { base: 6, power: 2.62 }; // cost of a bet = base * bet^power
+export const CLAW = {
+  headR: 0.34, prongLen: 0.82, prongR: 0.12, prongs: 3,
+  open: 0.95, shut: 0.22, // angle of the prongs from straight down (radians)
+  minY: 0.62, // the head never goes lower than this
+  speed: 2.3, accel: 9, // the rail (m/s, m/s2)
+  winch: 2.1, // going down and up (m/s)
+  closeTime: 0.35, openTime: 0.3,
+  grabR: 0.5, // a prize whose middle is within this of the claw's axis can be grabbed
+  swayFreq: 5.2, swayDamp: 0.12, swayGain: 0.45, // the head swings on its cable when the rail speeds up or brakes
+  settle: 0.05, // AUTO CLAW waits until the swing is smaller than this (m)
+};
+
+export const RULES = {
+  startCoins: 0,
+  dt: 1 / 60, // one physics step
+  gravity: 14,
+  capacity: 36, // prizes the machine holds; crates do not fit past it
+  trickleEvery: 5, // seconds between free prizes from the PRIZE GUY
+  trickleCap: 12, // he stops when this many prizes are inside...
+  trickleNeed: 3, // ...unless fewer than this many prizes in reach are light enough to hold: nobody gets stuck
+  overflow: 6, // prizes he may add past the machine's capacity for that
+  startPile: 12,
+  crateSize: 5,
+  grip: 1.5, // the claw's grip before upgrades (a common prize of the first machine weighs 1)
+  // Holding: force = grip * (holdBase + (1 - holdBase) * centering). Above the prize's weight it holds for good.
+  holdBase: 0.4,
+  slipRate: 3, slipFloor: 0.25, // how fast a prize that is too heavy slides out
+  swayStress: 0.6, // a swinging claw holds worse: weight * (1 + swayStress * swing / 0.5 m)
+  thinkTime: 0.9, // AUTO CLAW thinks this long before each go (better levels think faster)
+  autoAim: [0, 0.3, 0.22, 0.15, 0.09, 0.04], // AUTO CLAW's aiming error (m) by level
+  feverNeed: 200, // fever points to start a FEVER
+  feverPts: { C: 4, U: 6, R: 10, E: 18, L: 40, M: 100 },
+  feverTime: 12, feverMult: 2, feverGrip: 2, feverSpeed: 1.3, feverRain: 4,
+  offlineRate: 0.25, offlineCap: 8 * 3600, offlineMin: 60,
+  legendPity: 60, mythicPity: 1500, // crate prizes without one before the next is certain
+  crateGrowth: 1.04, steepCrates: 60, slowGrowth: 1.012,
+  setNeed: 7, setMult: 1.25, fullMult: 2, // of the 11 regular prizes of a machine
+  maxLootLevel: 8,
+};
 
 // ---------------------------------------------------------------- upgrades
-// cost of the next level = base * growth^level. `limit` and `stage` use their own tables.
+// cost of level n (0-based) = base * growth^n. `per` is what one level adds.
 export const UPGRADES = [
-  { id: 'limit', name: 'TABLE LIMIT', art: 'Chart increasing', max: BETS.length - 1,
-    desc: 'Unlocks the next, bigger bet.' },
-  { id: 'stage', name: 'BIGGER MACHINE', art: 'Slot machine', max: STAGES.length - 1,
-    desc: 'More reels and rows: more ways to win, and it pays better.' },
-  { id: 'auto', name: 'AUTO SPIN', art: 'Robot', max: 1, base: 60, growth: 1,
-    desc: 'The lever pulls itself.' },
-  { id: 'speed', name: 'GREASED REELS', art: 'Oil drum', max: 10, base: 100, growth: 8,
-    desc: 'Spins are 15% faster.', per: 0.15 },
-  { id: 'juice', name: 'JUICIER FRUIT', art: 'Tropical drink', max: 40, base: 20, growth: 3.6,
-    desc: 'All payouts x1.12.', per: 1.12 },
-  { id: 'wild', name: 'WILDER WILDS', art: 'Zany face', max: 6, base: 3000, growth: 25,
-    desc: 'WILD lands more often.', per: 0.3 },
-  { id: 'fire', name: 'HOT SAUCE', art: 'Hot pepper', max: 5, base: 8000, growth: 30,
-    desc: 'FIRE lands 8% more often.', per: 0.08 },
-  { id: 'fuse', name: 'LONGER FUSE', art: 'Firecracker', max: 4, base: 20e3, growth: 80,
-    desc: 'A MELTDOWN lasts 1 more spin.', per: 1 },
-  { id: 'heat', name: 'HOTTER MELTDOWN', art: 'Volcano', max: 5, base: 100e3, growth: 150,
-    desc: 'MELTDOWN multiplier +1.', per: 1 },
-  { id: 'pot', name: 'FAT POT', art: 'Honey pot', max: 5, base: 2000, growth: 25,
-    desc: 'The JACKPOT pot fills 50% faster.', per: 0.5 },
-  { id: 'luck', name: 'LUCKY GLOVES', art: 'Gloves', max: 10, base: 5000, growth: 20,
-    desc: 'Crates roll rare loot more often.', per: 1 },
-  { id: 'bulk', name: 'CROWBAR', art: 'Hammer and wrench', max: 2, base: 20e3, growth: 5000,
-    desc: 'Open 10 crates at once, then 100.' },
-  { id: 'offline', name: 'NIGHT SHIFT', art: 'Crescent moon', max: 3, base: 50e3, growth: 200,
-    desc: 'The machine earns 25% more while you are away.', per: 0.25 },
+  { id: 'grip', name: 'IRON GRIP', art: 'Mechanical arm', base: 3, growth: 1.6, max: 60, per: 1.2, text: 'Grip x1.2: holds heavier prizes' },
+  { id: 'machine', name: 'NEXT MACHINE', art: 'Joystick', base: 0, growth: 1, max: 5, per: 1, text: 'A new machine with new prizes' },
+  { id: 'auto', name: 'AUTO CLAW', art: 'Robot', base: 25, growth: 30, max: 5, per: 1, text: 'The claw plays by itself' },
+  { id: 'speed', name: 'TURBO MOTOR', art: 'High voltage', base: 15, growth: 3, max: 10, per: 0.15, text: 'Claw moves 15% faster' },
+  { id: 'value', name: 'PRICE TAGS', art: 'Label', base: 10, growth: 3.6, max: 40, per: 1.12, text: 'All prizes pay x1.12' },
+  { id: 'restock', name: 'PRIZE GUY', art: 'Package', base: 15, growth: 5, max: 8, per: 0.85, text: 'Free prizes arrive faster, and more fit' },
+  { id: 'wide', name: 'BIG CLAW', art: 'Lobster', base: 150, growth: 12, max: 6, per: 0.1, text: 'Wider claw: easier to grab' },
+  { id: 'steady', name: 'STEADY CABLE', art: 'Anchor', base: 120, growth: 10, max: 5, per: 0.12, text: 'The claw swings less and settles sooner' },
+  { id: 'luck', name: 'LUCKY STOCK', art: 'Four leaf clover', base: 2000, growth: 20, max: 10, per: 5, text: 'Rare prizes show up more' },
+  { id: 'fever', name: 'FEVER TIME', art: 'Fire', base: 5000, growth: 60, max: 5, per: 1, text: 'FEVER lasts 2 s longer and pays x0.5 more' },
+  { id: 'bulk', name: 'FORKLIFT', art: 'Tractor', base: 20000, growth: 1, max: 1, per: 1, text: 'Buy 3 crates at once' },
+  { id: 'offline', name: 'NIGHT SHIFT', art: 'Crescent moon', base: 50e3, growth: 200, max: 3, per: 0.25, text: 'Away pay +25%' },
 ];
 export const UPGRADE_BY_ID = Object.fromEntries(UPGRADES.map((u) => [u.id, u]));
 
-// ---------------------------------------------------------------- loot
+// ---------------------------------------------------------------- rarity
+// `chance` is the chance of one prize in a crate. `free` is the chance of one free prize from the PRIZE GUY.
+// `value` multiplies the machine's prize value, `weight` its prize weight, `r` is the size (metres).
 export const RARITIES = [
-  { id: 'C', name: 'COMMON', chance: 0.54, color: '#b8c4d6' },
-  { id: 'U', name: 'UNCOMMON', chance: 0.28, color: '#4be08a' },
-  { id: 'R', name: 'RARE', chance: 0.124, color: '#4aa8ff' },
-  { id: 'E', name: 'EPIC', chance: 0.044, color: '#c56bff' },
-  { id: 'L', name: 'LEGENDARY', chance: 0.0115, color: '#ffb52e' },
-  { id: 'M', name: 'MYTHIC', chance: 0.0005, color: '#ff4fd8' },
+  { id: 'C', name: 'COMMON', chance: 0.54, free: 0.7, value: 1, weight: 1, r: 0.46, color: '#b8c4d6' },
+  { id: 'U', name: 'UNCOMMON', chance: 0.28, free: 0.25, value: 2, weight: 1.1, r: 0.5, color: '#4be08a' },
+  { id: 'R', name: 'RARE', chance: 0.124, free: 0.05, value: 5, weight: 1.25, r: 0.54, color: '#4aa8ff' },
+  { id: 'E', name: 'EPIC', chance: 0.044, free: 0, value: 12, weight: 1.45, r: 0.6, color: '#c56bff' },
+  { id: 'L', name: 'LEGENDARY', chance: 0.0115, free: 0, value: 40, weight: 1.7, r: 0.68, color: '#ffb52e' },
+  { id: 'M', name: 'MYTHIC', chance: 0.0005, free: 0, value: 200, weight: 2, r: 0.76, color: '#ff4fd8' },
 ];
 export const RARITY_BY_ID = Object.fromEntries(RARITIES.map((r) => [r.id, r]));
-// LUCKY GLOVES and luck loot multiply the chance of the rare kinds (commons shrink to fit).
-export const LUCK_WEIGHT = { C: 0, U: 0, R: 0.05, E: 0.08, L: 0.1, M: 0.1 };
+export const RANK = { C: 0, U: 1, R: 2, E: 3, L: 4, M: 5 };
+// LUCKY STOCK and luck prizes multiply the chance of the rare kinds (commons shrink to fit).
+export const LUCK_WEIGHT = { C: 0, U: 0, R: 0.02, E: 0.03, L: 0.03, M: 0.015 };
 
-// Effect kinds (value v is multiplied by the loot's level unless noted):
-//  pay v        all payouts +v%                sym v (sym)  that symbol pays +v%
-//  wild v       WILD lands v% more often       fire v       FIRE lands v% more often
-//  speed v      spins v% faster                pot v        JACKPOT pot fills v% faster
-//  luck v       rare loot v% more likely       discount v   crates cost v% less
-//  twin v       v% chance of a bonus copy      offline v    offline earnings +v%
-//  fuse v       MELTDOWN lasts v more spins    heat v       MELTDOWN multiplier +v
-//  meltx v      MELTDOWN multiplier x(v+level-1)
-//  seventh v    every 7th spin pays x(v+level-1)
-//  refund       a spin that wins nothing gives the bet back (level does nothing)
-//  wild2        each WILD counts as 2 symbols (level does nothing)
-//  mega v       all payouts x(v+level-1)
-const L = (id, name, art, rarity, kind, v, flavor, sym) => ({ id, name, art, rarity, kind, v, flavor, sym });
+// ---------------------------------------------------------------- machines and their prizes
+// Effect kinds of a prize you own (value v is multiplied by its level unless noted):
+//  pay v       all prizes pay +v%              own v      prizes of its machine pay +v%
+//  grip v      grip +v%                        speed v    the claw is v% faster
+//  luck v      v luck points (LUCK_WEIGHT)     discount v crates cost v% less
+//  fever v     FEVER fills v% faster           offline v  away pay +v%
+//  twin v      v% chance a prize pays twice    wide v     claw v% wider
+//  magnet      prizes are pulled to the middle of the claw: grabs count as better centred (v + level/20)
+//  tenth v     every 10th prize pays x(v+level-1) (two of them add up)
+//  refund v    v% chance a crate is free (level adds 2%)
+//  feverx v    FEVER pays x(v+level-1) more
+//  mega v      all prizes pay x(v+level-1)
+// `hint` tells the artist (looks.js) what the plush is.
+const P = (id, name, rarity, kind, v, hint, flavor) => ({ id, name, rarity, kind, v, hint, flavor });
 
-export const CRATES = [
+export const MACHINES = [
   {
-    id: 'box', name: 'CARDBOARD BOX', art: 'Package', set: 'JUNK DRAWER', base: 12, growth: 1.045,
-    loot: [
-      L('paperclip', 'Paperclip', 'Paperclip', 'C', 'sym', 25, 'Holds the cherries together.', 'cherry'),
-      L('sock', 'Lone Sock', 'Socks', 'C', 'sym', 25, 'Its twin is in another box.', 'lemon'),
-      L('battery', 'Half a Battery', 'Battery', 'C', 'speed', 3, 'Still has some zap.'),
-      L('key', 'Spare Key', 'Key', 'C', 'discount', 2, 'Opens something. Probably.'),
-      L('soap', 'Hotel Soap', 'Soap', 'C', 'pay', 5, 'Clean money.'),
-      L('yoyo', 'Yo-Yo', 'Yo-yo', 'U', 'sym', 40, 'What goes down comes back up.', 'grapes'),
-      L('magnet', 'Fridge Magnet', 'Magnet', 'U', 'wild', 3, 'Attracts weirdos.'),
-      L('bulb', 'Bright Idea', 'Light bulb', 'U', 'pay', 10, 'Bet more. Genius.'),
-      L('tp', 'Emergency Roll', 'Roll of paper', 'U', 'sym', 40, 'For when the melons hit.', 'melon'),
-      L('flashlight', 'Flashlight', 'Flashlight', 'R', 'luck', 6, 'Finds the good stuff at the bottom.'),
-      L('teddy', 'Mr. Buttons', 'Teddy bear', 'R', 'pay', 20, 'He believes in you.'),
-      L('plunger', 'Jackpot Plunger', 'Plunger', 'E', 'pot', 60, 'Unclogs the jackpot.'),
-      L('die', 'Loaded Die', 'Game die', 'L', 'seventh', 3, 'Every 7th spin pays triple. Do not ask how.'),
-      L('toilet', 'Porcelain Throne', 'Toilet', 'M', 'mega', 2, 'Flush with cash. ALL payouts doubled.'),
+    id: 'pets', name: 'FLUFFY FRIENDS', series: 'Pet Shop', cost: 0, value: 1, weight: 1, crate: 3,
+    colors: { body: '#ff5fa8', trim: '#ffd23e', floor: '#ffe9f4', neon: '#2ee6ff' },
+    prizes: [
+      P('bear', 'Beary', 'C', 'own', 6, 'brown teddy bear, round ears, cream muzzle', 'The classic. Slightly judging you.'),
+      P('kitty', 'Mittens', 'C', 'own', 6, 'white cat, pointy ears, pink nose, whiskers', 'Will knock your coins off the table.'),
+      P('pup', 'Biscuit', 'C', 'pay', 1.5, 'tan puppy, floppy ears, tongue out', 'Has never had a thought.'),
+      P('bunny', 'Flop', 'C', 'speed', 1, 'pale pink bunny, long ears', 'Fast in theory.'),
+      P('hamster', 'Nugget', 'U', 'pay', 2.5, 'orange and white hamster, stuffed cheeks', 'Cheeks at capacity.'),
+      P('duck', 'Quackers', 'U', 'grip', 2, 'yellow duckling, orange beak', 'Suspiciously easy to hold.'),
+      P('piglet', 'Hamlet', 'U', 'discount', 1.5, 'pink piglet, snout, curly tail', 'To buy, or not to buy.'),
+      P('panda', 'Dumpling', 'R', 'pay', 4, 'panda, black ears and eye patches', 'Rolls better than it walks.'),
+      P('fox', 'Ember', 'R', 'luck', 5, 'orange fox, white cheeks, big tail', 'Knows where the rare ones are.'),
+      P('redpanda', 'Chai', 'E', 'twin', 4, 'red panda, striped tail, white brows', 'Two for the price of one, sometimes.'),
+      P('corgi', 'Sir Loaf', 'L', 'tenth', 5, 'corgi in a tiny gold crown and red cape', 'Every tenth prize is a royal one.'),
+      P('goldbear', 'Honeycomb', 'M', 'mega', 2, 'solid gold teddy bear, shiny, gem eyes', 'Twenty-four carat huggable.'),
     ],
   },
   {
-    id: 'gift', name: 'GIFT BOX', art: 'Wrapped gift', set: 'PARTY SUPPLIES', base: 15e3, growth: 1.045,
-    loot: [
-      L('balloon', 'Balloon', 'Balloon', 'C', 'pay', 8, 'Payouts go up.'),
-      L('candy', 'Mystery Candy', 'Candy', 'C', 'sym', 40, 'Cherry flavour. Mostly.', 'cherry'),
-      L('lollipop', 'Lollipop', 'Lollipop', 'C', 'sym', 40, 'Sour at first.', 'lemon'),
-      L('cupcake', 'Cupcake', 'Cupcake', 'C', 'sym', 40, 'Frosted with grape jelly.', 'grapes'),
-      L('popper', 'Party Popper', 'Party popper', 'C', 'fire', 3, 'A small, legal explosion.'),
-      L('confetti', 'Confetti Ball', 'Confetti ball', 'U', 'pay', 16, 'You will find it for years.'),
-      L('sparkler', 'Sparkler', 'Sparkler', 'U', 'fuse', 1, 'Keeps the meltdown lit.'),
-      L('firecracker', 'Firecracker', 'Firecracker', 'U', 'fire', 5, 'Hold it. Hold it...'),
-      L('cake', 'Birthday Cake', 'Birthday cake', 'U', 'sym', 60, 'Watermelon filling.', 'melon'),
-      L('pinata', 'Piñata', 'Piñata', 'R', 'twin', 5, 'Sometimes there is a second one inside.'),
-      L('maracas', 'Maracas', 'Maracas', 'R', 'speed', 6, 'Shake the reels faster.'),
-      L('champagne', 'Champagne', 'Bottle with popping cork', 'E', 'pay', 50, 'Pop!'),
-      L('mirrorball', 'Mirror Ball', 'Mirror ball', 'L', 'meltx', 2, 'MELTDOWN multiplier doubled. Disco inferno.'),
-      L('unicorn', 'Party Unicorn', 'Unicorn', 'M', 'mega', 2, 'Showed up uninvited. ALL payouts doubled.'),
+    id: 'sea', name: 'DEEP SEA SNUGGLES', series: 'Aquarium', cost: 60, value: 20, weight: 3, crate: 300,
+    colors: { body: '#19b8e6', trim: '#ffe05c', floor: '#dff8ff', neon: '#ff4fd8' },
+    prizes: [
+      P('fish', 'Blub', 'C', 'own', 6, 'orange clownfish, white stripes, fins', 'Forgot what it was doing.'),
+      P('crab', 'Pinchy', 'C', 'grip', 1.5, 'red crab, two claws, eye stalks', 'Respects a good claw.'),
+      P('star', 'Patrick-ish', 'C', 'pay', 1.5, 'pink starfish, five stubby arms', 'Legally distinct.'),
+      P('jelly', 'Wobble', 'C', 'own', 6, 'translucent lilac jellyfish, short tentacles', 'No bones about it.'),
+      P('octo', 'Inky', 'U', 'wide', 3, 'purple octopus, eight short curly arms', 'Eight ways to grab.'),
+      P('turtle', 'Shelldon', 'U', 'offline', 6, 'green sea turtle, patterned shell', 'Earns while you sleep. Slowly.'),
+      P('puffer', 'Spike', 'U', 'pay', 2.5, 'yellow pufferfish, little spikes, shocked face', 'Do not squeeze. Okay, squeeze.'),
+      P('whale', 'Bloop', 'R', 'pay', 4, 'blue whale, pale belly, water spout', 'Biggest fan of the machine.'),
+      P('seal', 'Pudding', 'R', 'speed', 2.5, 'white baby seal, black eyes and nose', 'Slides to the chute.'),
+      P('narwhal', 'Stabby', 'E', 'fever', 12, 'teal narwhal, spiral horn', 'The unicorn of the sea is always excited.'),
+      P('kraken', 'Kevin the Kraken', 'L', 'magnet', 0.35, 'dark red kraken, big tentacles, one angry eye, tiny ship on head', 'Pulls everything toward the claw.'),
+      P('pearl', 'The Pearl', 'M', 'mega', 2, 'giant iridescent pearl in an open clam with a face', 'It was inside you all along. No, the clam.'),
     ],
   },
   {
-    id: 'luggage', name: 'LOST LUGGAGE', art: 'Luggage', set: 'TOURIST TRAP', base: 8e6, growth: 1.045,
-    loot: [
-      L('sunglasses', 'Shades', 'Sunglasses', 'C', 'pay', 12, 'The future is bright.'),
-      L('flipflop', 'Flip-Flop', 'Thong sandal', 'C', 'speed', 3, 'Just the left one.'),
-      L('camera', 'Tourist Camera', 'Camera', 'C', 'sym', 60, 'Full of bell tower photos.', 'bell'),
-      L('compass', 'Compass', 'Compass', 'C', 'luck', 3, 'Points at the nearest legendary.'),
-      L('coconut', 'Coconut', 'Coconut', 'C', 'sym', 60, 'Lucky, according to the vendor.', 'clover'),
-      L('dolls', 'Nesting Dolls', 'Nesting dolls', 'U', 'twin', 4, 'There is always another one.'),
-      L('cactus', 'Tiny Cactus', 'Cactus', 'U', 'wild', 4, 'Hug at your own risk.'),
-      L('drink', 'Tiny Umbrella Drink', 'Tropical drink', 'U', 'pay', 25, 'Tastes like profit.'),
-      L('map', 'Treasure Map', 'World map', 'U', 'discount', 4, 'X marks the discount.'),
-      L('flamingo', 'Lawn Flamingo', 'Flamingo', 'R', 'sym', 150, 'Rings every bell in town.', 'bell'),
-      L('liberty', 'Souvenir Statue', 'Statue of liberty', 'R', 'pay', 45, 'Made somewhere else.'),
-      L('island', 'Timeshare Island', 'Desert island', 'E', 'offline', 100, 'It earns while you are away.'),
-      L('moai', 'Stone Face', 'Moai', 'L', 'refund', 1, 'Never flinches: a spin that wins nothing gives the bet back.'),
-      L('dodo', 'Living Dodo', 'Dodo', 'M', 'mega', 2, 'Not extinct, just hiding. ALL payouts doubled.'),
+    id: 'snack', name: 'MIDNIGHT SNACKS', series: 'Food Court', cost: 18000, value: 400, weight: 9, crate: 8.33e04,
+    colors: { body: '#ff9d2e', trim: '#fff3c4', floor: '#fff4e0', neon: '#9dff3a' },
+    prizes: [
+      P('mochi', 'Mochi', 'C', 'own', 6, 'pink mochi blob, sleepy face, dusted', 'Squish responsibly.'),
+      P('onigiri', 'Riceball', 'C', 'pay', 1.5, 'white rice ball, seaweed band, rosy cheeks', 'Triangle in spirit.'),
+      P('donut', 'Glaze', 'C', 'own', 6, 'donut, pink icing, sprinkles', 'The hole is part of the charm.'),
+      P('egg', 'Sunny', 'C', 'speed', 1, 'fried egg, yolk face', 'Over easy.'),
+      P('dumpling', 'Gyoza', 'U', 'pay', 2.5, 'steamed dumpling, pleated top, smug face', 'Full of secrets. And pork.'),
+      P('toast', 'Butters', 'U', 'discount', 1.5, 'slice of toast, pat of butter on top', 'Always lands crate side down.'),
+      P('peach', 'Peachy', 'U', 'luck', 3, 'peach, leaf, blush', 'Things are looking up.'),
+      P('boba', 'Tapioca', 'R', 'fever', 8, 'bubble tea cup, straw, pearls, happy face', 'Sugar rush in a cup.'),
+      P('sushi', 'Nigiri', 'R', 'pay', 4, 'salmon nigiri, rice body, fish blanket', 'Raw talent.'),
+      P('cake', 'Birthday', 'E', 'twin', 4, 'birthday cake slice, candle, strawberry', 'It is always somebody\'s birthday.'),
+      P('ramen', 'Final Bowl', 'L', 'feverx', 2, 'ramen bowl, noodles, egg, narutomaki, steam, chopsticks', 'FEVER, but with broth.'),
+      P('goldegg', 'The Golden Yolk', 'M', 'mega', 2, 'golden egg with a tiny crown, glowing', 'Laid by the machine itself.'),
     ],
   },
   {
-    id: 'case', name: 'SHADY BRIEFCASE', art: 'Briefcase', set: 'HIGH ROLLER', base: 6e9, growth: 1.045,
-    loot: [
-      L('banknote', 'Crisp Bill', 'Dollar banknote', 'C', 'pay', 20, 'Smells like a new car.'),
-      L('card', 'Somebody\'s Card', 'Credit card', 'C', 'discount', 3, 'No limit. Not yours.'),
-      L('necktie', 'Power Tie', 'Necktie', 'C', 'sym', 80, 'Gem-studded, tasteless.', 'gem'),
-      L('cocktail', 'Dry Martini', 'Cocktail glass', 'C', 'fire', 4, 'Shaken. Flammable.'),
-      L('watch', 'Loud Watch', 'Watch', 'C', 'speed', 4, 'Time is money.'),
-      L('wings', 'Flying Money', 'Money with wings', 'U', 'pay', 40, 'It flies toward you, for once.'),
-      L('tophat', 'Top Hat', 'Top hat', 'U', 'sym', 120, 'Fits over a crown.', 'crown'),
-      L('lipstick', 'Lucky Lipstick', 'Lipstick', 'U', 'wild', 5, 'Kiss the dice.'),
-      L('heel', 'Glass Slipper', 'High-heeled shoe', 'U', 'sym', 150, 'Four leaves, one shoe.', 'clover'),
-      L('car', 'Getaway Car', 'Racing car', 'R', 'speed', 10, 'Engine always running.'),
-      L('ring', 'Pinky Ring', 'Ring', 'R', 'sym', 300, 'Heavier than the hand.', 'gem'),
-      L('moneybag', 'Unmarked Bag', 'Money bag', 'E', 'pay', 130, 'Do not ask. Just count.'),
-      L('joker', 'Ace Up The Sleeve', 'Joker', 'L', 'wild2', 1, 'Every WILD counts as two symbols.'),
-      L('pocketslot', 'Pocket Slot Machine', 'Slot machine', 'M', 'mega', 2, 'It plays while you play. ALL payouts doubled.'),
+    id: 'spooky', name: 'HAUNTED HUGS', series: 'Ghost Train', cost: 5e06, value: 8000, weight: 27, crate: 2e07,
+    colors: { body: '#7a3cff', trim: '#9dff3a', floor: '#e9e0ff', neon: '#ff7a1a' },
+    prizes: [
+      P('ghost', 'Boo', 'C', 'own', 6, 'white sheet ghost, wavy bottom, blush', 'More scared of you.'),
+      P('pumpkin', 'Jack', 'C', 'pay', 1.5, 'jack-o-lantern, carved grin, stem', 'Lit.'),
+      P('bat', 'Flap', 'C', 'speed', 1, 'purple bat, little wings, fangs', 'Hangs around the top rail.'),
+      P('blackcat', 'Hex', 'C', 'own', 6, 'black cat, yellow eyes, witch hat optional', 'Crossing your path on purpose.'),
+      P('zombear', 'Beary (Again)', 'U', 'pay', 2.5, 'green zombie teddy bear, stitches, one button eye', 'He got better. Sort of.'),
+      P('mummy', 'Wraps', 'U', 'grip', 2, 'mummy wrapped in bandages, one eye showing', 'Holds itself together.'),
+      P('eyeball', 'Iris', 'U', 'luck', 3, 'big eyeball, red veins, tiny bat wings', 'Sees the rare ones coming.'),
+      P('vampire', 'Count Squish', 'R', 'offline', 10, 'vampire with cape, fangs, widow peak', 'Works nights.'),
+      P('witchcat', 'Morgana', 'R', 'pay', 4, 'grey cat in a purple witch hat, on a broom', 'Brews trouble, and tea.'),
+      P('reaper', 'Mr. Scythe', 'E', 'refund', 8, 'grim reaper in black hood, tiny scythe, skull face, cute', 'Some crates are on the house.'),
+      P('demon', 'Lil Hades', 'L', 'tenth', 6, 'red demon lord, horns, pitchfork, flame crown, grin', 'Every tenth soul, er, prize.'),
+      P('bedthing', 'The Thing Under the Bed', 'M', 'mega', 2, 'black fuzzy blob, many glowing eyes, wide toothy smile', 'It only wanted a hug.'),
     ],
   },
   {
-    id: 'urn', name: 'ANCIENT URN', art: 'Amphora', set: 'CURSED RELICS', base: 10e12, growth: 1.045,
-    loot: [
-      L('bone', 'Lucky Bone', 'Bone', 'C', 'pay', 30, 'Lucky for you. Not for him.'),
-      L('candle', 'Eternal Candle', 'Candle', 'C', 'fuse', 1, 'Burns one more spin.'),
-      L('scroll', 'Fine Print', 'Scroll', 'C', 'luck', 4, 'Nobody reads it.'),
-      L('oldkey', 'Skeleton Key', 'Old key', 'C', 'discount', 3, 'Opens crates the cheap way.'),
-      L('feather', 'Phoenix Feather', 'Feather', 'C', 'speed', 4, 'Tickles the reels.'),
-      L('dagger', 'Royal Dagger', 'Dagger', 'U', 'sym', 200, 'Every crown needs one behind it.', 'crown'),
-      L('skull', 'Yorick', 'Skull', 'U', 'pay', 60, 'Alas, poor losses.'),
-      L('nazar', 'Evil Eye', 'Nazar amulet', 'U', 'luck', 8, 'Stares down bad rolls.'),
-      L('hourglass', 'Slow Hourglass', 'Hourglass done', 'U', 'fuse', 1, 'The sand takes its time.'),
-      L('wand', 'Wild Wand', 'Magic wand', 'R', 'wild', 8, 'Turns anything zany.'),
-      L('crystal', 'Crystal Ball', 'Crystal ball', 'R', 'pot', 120, 'It sees a jackpot in your future.'),
-      L('lamp', 'Genie Lamp', 'Diya lamp', 'E', 'pay', 220, 'Three wishes. All money.'),
-      L('dragon', 'Pet Dragon', 'Dragon', 'L', 'sym', 600, 'Hoards sevens. Lucky 7 pays 7 times more.', 'seven'),
-      L('phoenix', 'Phoenix', 'Phoenix bird', 'M', 'mega', 2, 'Rises from every bust. ALL payouts doubled.'),
+    id: 'space', name: 'COSMIC CUDDLES', series: 'Planetarium', cost: 1.2e09, value: 160e3, weight: 81, crate: 4.17e09,
+    colors: { body: '#2b3cff', trim: '#2ee6ff', floor: '#e0e8ff', neon: '#ffd23e' },
+    prizes: [
+      P('alien', 'Zorp', 'C', 'own', 6, 'green alien, big black eyes, antennae', 'Comes in peace. Leaves in pieces of plush.'),
+      P('astro', 'Major Tom Cat', 'C', 'pay', 1.5, 'cat in a white astronaut helmet', 'Ground control to Major Tom Cat.'),
+      P('moon', 'Luna', 'C', 'own', 6, 'pale yellow moon, craters, sleepy face, nightcap', 'Phases through walls. Not the glass though.'),
+      P('starry', 'Twinkle', 'C', 'speed', 1, 'five-point yellow star, happy face', 'Little.'),
+      P('ufo', 'Saucer', 'U', 'wide', 3, 'flying saucer, glass dome, tiny alien inside, lights', 'Abducts prizes.'),
+      P('robot', 'Beep', 'U', 'pay', 2.5, 'boxy silver robot, antenna, heart screen', 'Feels things now.'),
+      P('rocket', 'Blastoff', 'U', 'speed', 2, 'red and white rocket, fins, window, flame', 'To the chute and beyond.'),
+      P('saturn', 'Ringo', 'R', 'pay', 4, 'saturn, tan stripes, rings, calm face', 'Put a ring on it.'),
+      P('comet', 'Halley', 'R', 'fever', 8, 'icy blue comet, sparkly tail, excited face', 'Comes around every 76 prizes.'),
+      P('blackhole', 'Void', 'E', 'discount', 6, 'black sphere, glowing orange accretion ring, tiny eyes', 'Prices fall in.'),
+      P('sun', 'Big Sunny', 'L', 'feverx', 2, 'sun, flame mane, sunglasses, big grin', 'The original FEVER.'),
+      P('galaxy', 'Galaxy Brain', 'M', 'mega', 2, 'pink brain swirled with a galaxy, stars, serene face', 'Has figured the machine out.'),
     ],
   },
   {
-    id: 'pod', name: 'ABDUCTION POD', art: 'Flying saucer', set: 'NOT FROM HERE', base: 12e15, growth: 1.045,
-    loot: [
-      L('rock', 'Moon Rock', 'Rock', 'C', 'pay', 50, 'Worth its weight in moon.'),
-      L('dish', 'Space Dish', 'Satellite antenna', 'C', 'fire', 5, 'Picks up heat from orbit.'),
-      L('telescope', 'Telescope', 'Telescope', 'C', 'luck', 5, 'Spots rare loot light years away.'),
-      L('invader', 'Space Invader', 'Alien monster', 'C', 'sym', 100, 'Comes in sevens.', 'seven'),
-      L('rocket', 'Rocket', 'Rocket', 'C', 'speed', 5, 'Strapped to the reels.'),
-      L('satellite', 'Stolen Satellite', 'Satellite', 'U', 'pay', 100, 'Beams money down.'),
-      L('comet', 'Pet Comet', 'Comet', 'U', 'heat', 1, 'Meltdowns burn hotter.'),
-      L('planet', 'Ringed Planet', 'Ringed planet', 'U', 'sym', 400, 'The rings are solid gems.', 'gem'),
-      L('robot', 'Copy Bot', 'Robot', 'U', 'twin', 6, 'Beep. One more. Beep.'),
-      L('alien', 'Greg', 'Alien', 'R', 'wild', 10, 'Greg is wild.'),
-      L('star', 'Fallen Star', 'Shooting star', 'R', 'pay', 180, 'You wished for money.'),
-      L('dna', 'Luck Gene', 'Dna', 'E', 'pay', 380, 'It runs in the family now.'),
-      L('milkyway', 'The Milky Way', 'Milky way', 'L', 'mega', 3, 'All of it. ALL payouts tripled.'),
-      L('blackhole', 'Pocket Black Hole', 'Hole', 'M', 'mega', 2, 'Coins fall in. More fall out. ALL payouts doubled.'),
+    id: 'myth', name: 'LEGENDS ONLY', series: 'Olympus', cost: 2.5e11, value: 3.2e6, weight: 243, crate: 8.68e11,
+    colors: { body: '#f4c531', trim: '#ffffff', floor: '#fff8d8', neon: '#ff4fd8' },
+    prizes: [
+      P('dragon', 'Smoulder', 'C', 'own', 6, 'green baby dragon, tiny wings, horns, smoke puff', 'Has a hoard. It is one coin.'),
+      P('unicorn', 'Sparkle', 'C', 'pay', 1.5, 'white unicorn, rainbow mane, gold horn', 'Believes in you.'),
+      P('yeti', 'Frosty', 'C', 'own', 6, 'white fluffy yeti, blue face, big feet', 'Abominably soft.'),
+      P('phoenix', 'Cinder', 'C', 'speed', 1, 'orange phoenix chick, flame crest and tail', 'Keeps coming back.'),
+      P('cerberus', 'Fluffy x3', 'U', 'grip', 2.5, 'three-headed black puppy, red collar', 'Three good boys.'),
+      P('kitsune', 'Nine', 'U', 'luck', 4, 'white fox, nine tails with red tips, red markings', 'Nine tails, nine lives of luck.'),
+      P('griffin', 'Gus', 'U', 'pay', 2.5, 'griffin, eagle head, lion body, small wings', 'Half and half.'),
+      P('pegasus', 'Updraft', 'R', 'speed', 3, 'white winged horse, blue mane', 'Air mail for prizes.'),
+      P('kirin', 'Qilin', 'R', 'pay', 4, 'jade dragon-horse, antlers, gold scales', 'Good fortune, guaranteed-ish.'),
+      P('hydra', 'Heads Up', 'E', 'twin', 6, 'teal hydra, five small heads on one round body', 'Cut one prize, two grow back.'),
+      P('golddragon', 'Emperor Long', 'L', 'magnet', 0.5, 'long golden dragon coiled into a ball, whiskers, pearl', 'The pile bows toward the claw.'),
+      P('luckycat', 'Maneki, God of Luck', 'M', 'mega', 3, 'white maneki-neko lucky cat, raised paw, gold coin, halo, glowing', 'The patron saint of one more try.'),
     ],
   },
 ];
-export const CRATE_BY_ID = Object.fromEntries(CRATES.map((c) => [c.id, c]));
-export const LOOT = CRATES.flatMap((c, ix) => c.loot.map((l) => Object.assign(l, { crate: c.id, tier: ix })));
-export const LOOT_BY_ID = Object.fromEntries(LOOT.map((l) => [l.id, l]));
-export const REGULAR_PER_CRATE = 13;
-export const TOTAL_REGULAR = CRATES.length * REGULAR_PER_CRATE;
+export const MACHINE_BY_ID = Object.fromEntries(MACHINES.map((m) => [m.id, m]));
+export const PRIZES = MACHINES.flatMap((m, ix) => m.prizes.map((p) => Object.assign(p, { machine: m.id, tier: ix })));
+export const PRIZE_BY_ID = Object.fromEntries(PRIZES.map((p) => [p.id, p]));
+export const REGULAR_PER_MACHINE = 11;
+export const TOTAL_REGULAR = MACHINES.length * REGULAR_PER_MACHINE;
+// Size (m), weight and value of a prize before any bonus.
+export const prizeR = (p) => RARITY_BY_ID[p.rarity].r;
+export const prizeWeight = (p) => MACHINES[p.tier].weight * RARITY_BY_ID[p.rarity].weight;
+export const prizeBase = (p) => MACHINES[p.tier].value * RARITY_BY_ID[p.rarity].value;
 
-// Interface icons that are not symbols, crates, loot or upgrades.
+// Interface icons (Fluent Emoji 3D sprites, tools/import_art.py). Prize pictures are rendered
+// from the plush models by tools/prize_icons.mjs into game/assets/prizes/<id>.png.
 export const ICONS = {
   coin: 'Coin', trophy: 'Trophy', gear: 'Gear', sound: 'Speaker high volume', mute: 'Muted speaker',
   chart: 'Bar chart', sparkles: 'Sparkles', lock: 'Locked', save: 'Floppy disk', star: 'Glowing star',
-  moneyface: 'Money-mouth face', party: 'Partying face', boom: 'Collision', backpack: 'Backpack',
+  party: 'Partying face', boom: 'Collision', backpack: 'Backpack', crate: 'Package', camera: 'Movie camera',
+  claw: 'Clamp', teddy: 'Teddy bear',
 };
-
-// Every sprite the game uses: { id: Fluent Emoji name }. Read by tools/import_art.py.
+// Every sprite the game uses: { id: Fluent Emoji name }.
 export function artList() {
   const out = {};
-  for (const s of [...SYMBOLS, WILD, FIRE]) if (s.art) out[s.id] = s.art;
-  for (const c of CRATES) { out[`crate_${c.id}`] = c.art; for (const l of c.loot) out[l.id] = l.art; }
   for (const u of UPGRADES) out[`up_${u.id}`] = u.art;
   for (const [id, art] of Object.entries(ICONS)) out[`ic_${id}`] = art;
   return out;

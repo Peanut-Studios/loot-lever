@@ -14,11 +14,6 @@ export function text(el, v) {
   el.__t = v; el.textContent = v;
   return true;
 }
-export function html(el, v) {
-  if (!el || el.__h === v) return false;
-  el.__h = v; el.innerHTML = v;
-  return true;
-}
 export function attr(el, name, v) {
   const key = `__a_${name}`;
   if (!el || el[key] === v) return false;
@@ -33,6 +28,13 @@ export function cls(el, name, on) {
   el[key] = on; el.classList.toggle(name, on);
   return true;
 }
+// A style property (or a --variable), written only when it changed.
+export function css(el, name, v) {
+  const key = `__s_${name}`;
+  if (!el || el[key] === v) return false;
+  el[key] = v; el.style.setProperty(name, v);
+  return true;
+}
 // Restarts a one-shot CSS animation class.
 export function pop(el, name = 'pop') {
   if (!el) return;
@@ -43,17 +45,29 @@ export function pop(el, name = 'pop') {
 
 export const sprite = (id, c = '') => `<img class="spr ${c}" src="assets/sprites/${id}.png" alt="" draggable="false">`;
 export const coin = '<img class="spr coin" src="assets/sprites/ic_coin.png" alt="coins" draggable="false">';
+// The picture of a prize (rendered from its 3D model by tools/prize_icons.mjs).
+export const prizeSrc = (id) => `assets/prizes/${id}.png`;
+export const prizeImg = (id, c = '') => `<img class="pic ${c}" src="${prizeSrc(id)}" alt="" draggable="false">`;
 // A heading with a chrome or gold fill and a dark outline (two stacked layers).
 export const chrome = (t, c = '') => `<span class="chrome ${c}" data-t="${esc(t)}"><span>${esc(t)}</span></span>`;
+// 'FLUFFY FRIENDS' -> 'Fluffy Friends', for names inside a sentence.
+export const nice = (name) => name.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
 
-// "10.0K" -> "10K", "1.50M" -> "1.5M": for bets and other round numbers.
-export const short = (n) => fmt(n).replace(/(\.\d*?)0+(?=\D|$)/, '$1').replace(/\.(?=\D|$)/, '');
-// Coins that may be smaller than one: 0.35, 4.2, 37, 12.5K.
+// Coins that may be smaller than one hundred keep their cents: 0.35, 4.2, 37.5, then 1,234 and 12.5K.
+// Rounded down, so the page never shows more than there is.
 export function money(n) {
   const a = Math.abs(n);
-  if (a > 0 && a < 10) return trim(n, 2);
-  if (a < 100) return trim(n, 1);
+  if (!Number.isFinite(n)) return '∞';
+  if (a < 10) return trim(Math.floor(n * 100 + 1e-6) / 100, 2);
+  if (a < 100) return trim(Math.floor(n * 10 + 1e-6) / 10, 1);
   return fmt(n);
+}
+// A price: like money, but rounded up, so what is shown is always enough.
+export function price(n) {
+  if (!Number.isFinite(n)) return '∞';
+  if (n < 10) return trim(Math.ceil(n * 100 - 1e-6) / 100, 2);
+  if (n < 100) return trim(Math.ceil(n * 10 - 1e-6) / 10, 1);
+  return fmt(Math.ceil(n - 1e-6));
 }
 // A multiplier: x1.5, x12.4, x350, x1.20M
 export function mult(n) {

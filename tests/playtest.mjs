@@ -1,11 +1,14 @@
 // Playtest: checks the rules in Node and lets the bot play whole games.
 // Run: node tests/playtest.mjs
 import {
-  SYMBOLS, WILD, FIRE, STAGES, RULES, BETS, UPGRADES, RARITIES, CRATES, LOOT, LOOT_BY_ID,
-  REGULAR_PER_CRATE, TOTAL_REGULAR, SYMBOL_BY_ID, artList, fmt,
+  BOX, CLAW, RULES, UPGRADES, UPGRADE_BY_ID, RARITIES, MACHINES, PRIZES, PRIZE_BY_ID, REGULAR_PER_MACHINE, TOTAL_REGULAR,
+  prizeR, prizeWeight, prizeBase, artList, fmt, trim, SAVE_KEY,
 } from '../game/js/data.js';
-import { Game, rawEV, STAGE_PAY, fireChance, lootLevel, copiesFor } from '../game/js/logic.js';
+import { Game, lootLevel, copiesFor } from '../game/js/logic.js';
+import { Pit, overChute, FENCE } from '../game/js/physics.js';
 import { Bot, act, playOut } from '../game/js/bot.js';
+import { LOOKS } from '../game/js/looks.js';
+import { plushGeometry } from '../game/js/plush.js';
 import fs from 'node:fs';
 
 let failed = 0;
@@ -15,472 +18,550 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol * Math.max(1, Math.abs(b));
 const section = (name) => console.log(`-- ${name}`);
 const rich = (seed = 1) => { const g = new Game(seed); g.coins = 1e30; return g; };
 const drain = (g) => { const ev = g.events.slice(); g.events.length = 0; return ev; };
-// Forces the next grids. Each is an array of columns.
-const force = (g, ...grids) => { const real = g.rollGrid.bind(g); let i = 0; g.rollGrid = () => (i < grids.length ? grids[i++] : real()); };
-const endSpin = (g) => { g.step(g.spin.dur + 0.001); return drain(g); };
-// Opens crates in a test without the price ever mattering.
-const open = (g, t, n) => { g.crates[CRATES[t].id].bought = 0; g.coins = 1e30; return g.openCrates(t, n); };
+// Steps the game until `done(game)` or `max` seconds; returns every event on the way.
+const run = (g, max, done = () => false) => {
+  const ev = [];
+  for (let t = 0; t < max && !done(g); t += 0.05) { g.step(0.05); ev.push(...drain(g)); }
+  return ev;
+};
+// Sends the claw down on a body and waits until it is back and open. Returns the events.
+const grabAt = (g, b, dx = 0) => { g.aimAt(b.x + dx, b.z, true); return run(g, 30, (x) => x.claw.phase === 'ready' && x.claw.tx === null && x.time > 0.3); };
+// A game with machine `ix` open and on screen.
+const at = (ix, seed = 1) => { const g = rich(seed); g.up.machine = ix; g.up.grip = g.gripNeeded(ix) + 8; g.setMachine(ix, true); drain(g); return g; };
+const give = (g, id, n = 1) => { g.loot[id] = (g.loot[id] || 0) + n; g.recalc(); };
 
 // ---------------------------------------------------------------- data
 section('data');
 {
   const ids = new Set();
-  for (const l of LOOT) { check(!ids.has(l.id), `loot id ${l.id} is used once`); ids.add(l.id); }
-  check(LOOT.length === CRATES.length * 14, 'every crate holds 14 loot');
-  check(TOTAL_REGULAR === 78, 'there are 78 regular loot');
-  for (const c of CRATES) {
-    const n = (r) => c.loot.filter((l) => l.rarity === r).length;
-    check(n('C') === 5 && n('U') === 4 && n('R') === 2 && n('E') === 1 && n('L') === 1 && n('M') === 1, `${c.id}: 5 common, 4 uncommon, 2 rare, 1 epic, 1 legendary, 1 mythic`);
-    check(c.loot.filter((l) => l.rarity !== 'M').length === REGULAR_PER_CRATE, `${c.id}: 13 regular loot`);
+  for (const p of PRIZES) { check(!ids.has(p.id), `prize id ${p.id} is used once`); ids.add(p.id); }
+  check(MACHINES.length === 6 && PRIZES.length === 72, 'six machines, 72 prizes');
+  check(TOTAL_REGULAR === 66 && REGULAR_PER_MACHINE === 11, '66 regular prizes, 11 a machine');
+  const KINDS = ['pay', 'own', 'grip', 'speed', 'luck', 'discount', 'fever', 'offline', 'twin', 'wide', 'magnet', 'tenth', 'refund', 'feverx', 'mega'];
+  for (const m of MACHINES) {
+    const n = (r) => m.prizes.filter((p) => p.rarity === r).length;
+    check(n('C') === 4 && n('U') === 3 && n('R') === 2 && n('E') === 1 && n('L') === 1 && n('M') === 1, `${m.id}: 4 common, 3 uncommon, 2 rare, 1 epic, 1 legendary, 1 mythic`);
+    check(m.name && m.series && m.colors && m.colors.body && m.colors.trim && m.colors.floor && m.colors.neon, `${m.id} has a name and colours`);
+    check(m.prizes.find((p) => p.rarity === 'M').kind === 'mega', `${m.id}: the mythic multiplies all pay`);
   }
-  for (const l of LOOT) {
-    check(l.name && l.flavor && l.art, `${l.id} has a name, a line of text and art`);
-    check(l.kind !== 'sym' || SYMBOLS.some((s) => s.id === l.sym), `${l.id} names a real symbol`);
+  for (const p of PRIZES) {
+    check(p.name && p.flavor && p.hint, `${p.id} has a name, a hint and a line of text`);
+    check(KINDS.includes(p.kind) && p.v > 0, `${p.id} has a known effect`);
+    check(typeof LOOKS[p.id] === 'function', `${p.id} has a look`);
   }
-  check(near(RARITIES.reduce((a, r) => a + r.chance, 0), 1, 1e-9), 'rarity chances add up to 1');
-  for (let i = 1; i < CRATES.length; i++) check(CRATES[i].base > CRATES[i - 1].base * 50, `${CRATES[i].id} costs far more than the crate before it`);
-  for (let i = 1; i < STAGES.length; i++) {
-    check(STAGES[i].cost > STAGES[i - 1].cost && STAGES[i].rtp > STAGES[i - 1].rtp, `machine ${STAGES[i].id} costs more and pays better`);
-    check(STAGES[i].cols * STAGES[i].rows > STAGES[i - 1].cols * STAGES[i - 1].rows, `machine ${STAGES[i].id} is bigger`);
+  check(Object.keys(LOOKS).every((id) => PRIZE_BY_ID[id]), 'every look belongs to a prize');
+  for (let i = 1; i < MACHINES.length; i++) {
+    check(MACHINES[i].cost > MACHINES[i - 1].cost * 50 && MACHINES[i].value === MACHINES[i - 1].value * 20 && MACHINES[i].weight === MACHINES[i - 1].weight * 3, `${MACHINES[i].id} costs much more, pays 20 times more and weighs 3 times more`);
+    check(MACHINES[i].crate > MACHINES[i - 1].crate * 20, `${MACHINES[i].id}: crates cost more than the machine before`);
   }
-  for (let i = 1; i < BETS.length; i++) check(BETS[i] > BETS[i - 1], `bet ${i} is bigger than the one before`);
-  // Sprites: every art id has a file once tools/import_art.py ran.
-  const art = artList();
-  check(Object.keys(art).length > 100, 'the art list covers symbols, crates, loot, upgrades and icons');
-  const missing = [...Object.keys(art), 'seven'].filter((id) => !fs.existsSync(`game/assets/sprites/${id}.png`));
-  check(missing.length === 0, `every sprite file exists${missing.length ? ` (missing: ${missing.slice(0, 8).join(', ')})` : ''}`);
-  check(fmt(999) === '999' && fmt(9999) === '9,999' && fmt(12345) === '12.3K' && fmt(1.5e9) === '1.50B' && fmt(999999) === '1.00M', 'numbers are written short');
+  for (const key of ['chance', 'free']) check(near(RARITIES.reduce((a, r) => a + r[key], 0), 1, 1e-9), `rarity ${key} chances add up to 1`);
+  check(RARITIES.find((r) => r.id === 'M').chance === 1 / 2000, 'a mythic is 1 in 2,000 crate prizes');
+  for (let i = 1; i < RARITIES.length; i++) check(RARITIES[i].value > RARITIES[i - 1].value && RARITIES[i].weight > RARITIES[i - 1].weight && RARITIES[i].r > RARITIES[i - 1].r, `${RARITIES[i].name} is worth more, heavier and bigger`);
+  check(UPGRADES.length === 12 && new Set(UPGRADES.map((u) => u.id)).size === 12, '12 upgrades');
+  for (const u of UPGRADES) check(u.name && u.text && u.art && u.max >= 1, `${u.id} has a name, a text and art`);
+  for (const [id, art] of Object.entries(artList())) check(fs.existsSync(`game/assets/sprites/${id}.png`), `sprite ${id} (${art}) is imported`);
+  for (const p of PRIZES) check(fs.existsSync(`game/assets/prizes/${p.id}.png`), `prize picture ${p.id} is rendered`);
+  check(fmt(0) === '0' && fmt(9999) === '9,999' && fmt(12345) === '12.3K' && fmt(1.5e9) === '1.50B' && fmt(999999) === '1.00M', 'numbers are short');
+  check(trim(1.5) === '1.5' && trim(2) === '2' && trim(1.255, 2) === '1.25' || trim(1.255, 2) === '1.26', 'multipliers drop trailing zeros');
+  check(SAVE_KEY === 'loot-lever.save.v2', 'the claw game saves under its own key (slot machine saves are left alone)');
+  check(lootLevel(0) === 0 && lootLevel(1) === 1 && lootLevel(2) === 2 && lootLevel(3) === 2 && lootLevel(4) === 3 && lootLevel(1e9) === RULES.maxLootLevel, 'copies level a prize up at 2, 4, 8 ...');
+  check(copiesFor(1) === 1 && copiesFor(4) === 8, 'copiesFor is the inverse');
 }
 
-// ---------------------------------------------------------------- pay table
-section('pay table');
+// ---------------------------------------------------------------- plush models
+section('plush models');
 {
-  for (let i = 0; i < STAGES.length; i++) {
-    const st = STAGES[i];
-    check(near(rawEV(i, WILD.w, st.fire), st.rtp, 1e-9), `${st.id}: the pay table returns its rtp (${st.rtp})`);
-    const g = rich(11 + i);
-    g.up.stage = i;
-    g.recalc();
-    check(near(g.ev(), st.rtp, 1e-9), `${st.id}: a new game's average return is the rtp`);
-    let won = 0;
-    let hits = 0;
-    const n = 150000;
-    for (let k = 0; k < n; k++) { const t = g.evaluate(g.rollGrid(), 1).reduce((a, w) => a + w.pay, 0); won += t; if (t > 0) hits++; }
-    check(near(won / n, st.rtp, 0.06), `${st.id}: ${n} simulated spins return ${(won / n).toFixed(3)}, close to ${st.rtp}`);
-    check(hits / n > 0.12 && hits / n < 0.8, `${st.id}: ${(100 * hits / n).toFixed(0)}% of spins win something`);
-    for (const s of SYMBOLS) check(STAGE_PAY[i][s.id] > 0, `${st.id}: ${s.id} pays`);
-    const p = SYMBOLS.map((s) => g.payOf(s.id, st.cols));
-    check(p.every((v, k) => k === 0 || v > p[k - 1]), `${st.id}: rarer symbols pay more`);
-    check(g.payOf('cherry', st.minRun - 1) === 0 && g.payOf('cherry', st.minRun) > 0, `${st.id}: the shortest paying run is ${st.minRun}`);
+  let most = 0;
+  for (const p of PRIZES) {
+    let g = null;
+    try { g = plushGeometry(p.id); } catch (e) { check(false, `${p.id} builds (${e.message})`); continue; }
+    most = Math.max(most, g.triangles);
+    check(g.triangles > 300 && g.triangles <= 9000, `${p.id}: ${g.triangles} triangles (at most 9,000)`);
+    const pos = g.geo.attributes.position;
+    let far = 0; let bad = false;
+    for (let i = 0; i < pos.count; i++) { const d = Math.hypot(pos.getX(i), pos.getY(i), pos.getZ(i)); if (!(d >= 0)) bad = true; far = Math.max(far, d); }
+    check(!bad && far >= 0.8 && far <= 1.62, `${p.id}: reaches ${far.toFixed(2)} from its centre (the physics ball is 1)`);
+    check(['soft', 'gold', 'pearl'].includes(g.finish), `${p.id}: finish ${g.finish}`);
   }
-  const g = rich(5);
-  g.up.stage = 3;
-  g.recalc();
-  let wildFirst = 0;
-  const seen = new Set();
-  for (let k = 0; k < 4000; k++) { const grid = g.rollGrid(); for (const x of grid[0]) if (x === WILD.id) wildFirst++; for (const col of grid) for (const x of col) seen.add(x); }
-  check(wildFirst === 0, 'WILD never lands on the first reel');
-  check(seen.size === SYMBOLS.length + 2, 'every symbol, WILD and FIRE can land');
-  check(g.rollGrid().length === 5 && g.rollGrid()[0].length === 3, 'the grid has the size of the machine');
-}
-
-// ---------------------------------------------------------------- evaluating a grid
-section('wins');
-{
-  const g = rich(2);
-  g.up.stage = 3; // 5x3, runs of 3+
-  g.recalc();
-  // Grids are written as columns (reels), top to bottom.
-  const A = 'cherry'; const W = 'wild'; const F = 'fire';
-  let wins = g.evaluate([[A, 'lemon', 'grapes'], [A, 'melon', 'bell'], [A, 'clover', 'gem'], ['crown', 'seven', 'bell'], ['gem', 'crown', 'seven']], 10);
-  check(wins.length === 1 && wins[0].sym === A && wins[0].run === 3 && wins[0].ways === 1, 'three cherries from the left are one way');
-  check(near(wins[0].pay, 10 * g.payOf(A, 3), 1e-9), 'a way pays bet * value');
-  wins = g.evaluate([[A, A, 'lemon'], [A, A, 'melon'], ['bell', 'clover', A], ['crown', 'seven', 'bell'], ['gem', 'crown', 'seven']], 1);
-  check(wins.length === 1 && wins[0].ways === 4 && wins[0].run === 3, 'ways multiply: 2 x 2 x 1 cherries = 4 ways');
-  check(wins[0].cells.length === 5, 'a win lists every cell in it');
-  wins = g.evaluate([[A, 'lemon', 'grapes'], [W, 'melon', 'bell'], [A, 'clover', 'gem'], [A, 'seven', 'bell'], ['gem', 'crown', 'seven']], 1);
-  check(wins.length === 1 && wins[0].sym === A && wins[0].run === 4, 'WILD continues a run');
-  wins = g.evaluate([[A, 'lemon', 'grapes'], [A, 'melon', 'bell'], ['clover', 'gem', 'crown'], [A, A, A], [A, A, A]], 1);
-  check(wins.length === 0, 'two in a row do not pay on a big machine');
-  wins = g.evaluate([['lemon', 'grapes', 'melon'], [A, 'bell', 'clover'], [A, 'gem', 'crown'], [A, 'seven', 'bell'], [A, 'gem', 'crown']], 1);
-  check(wins.length === 0, 'a run must start on the first reel');
-  wins = g.evaluate([[A, 'lemon', 'grapes'], [W, W, 'bell'], [A, 'lemon', 'gem'], ['crown', 'seven', 'bell'], ['gem', 'crown', 'seven']], 1);
-  check(wins.length === 2 && wins.every((w) => w.ways === 2 && w.run === 3) && wins.some((w) => w.sym === A) && wins.some((w) => w.sym === 'lemon'), 'WILD helps two symbols at once');
-  check(g.evaluate([[F, F, F], [F, F, F], [F, F, F], [F, F, F], [F, F, F]], 1).length === 0, 'FIRE itself pays nothing');
-  const B = 'lemon';
-  const g0 = rich(3); // 3x1 machine: pairs pay
-  wins = g0.evaluate([[A], [A], [B]], 1);
-  check(wins.length === 1 && wins[0].run === 2, 'on the first machine a pair pays');
-  check(g0.evaluate([[A], [B], [A]], 1).length === 0, 'the pair must be on reels 1 and 2');
-}
-
-// ---------------------------------------------------------------- spinning
-section('spinning');
-{
-  const g = new Game(4);
-  check(g.coins === RULES.startCoins && g.bet() === 1 && g.cols === 3 && g.rows === 1, 'a new game: start coins, bet 1, a 3x1 machine');
-  force(g, [['cherry'], ['lemon'], ['bell']]);
-  check(g.pull() === true && g.coins === RULES.startCoins - 1, 'a pull takes the bet');
-  check(g.pull() === false, 'no second pull while the reels turn');
-  let ev = drain(g);
-  check(ev.length === 1 && ev[0].type === 'spin_start' && ev[0].grid.length === 3 && ev[0].dur > 0, 'spin_start carries the grid and the duration');
-  g.step(0.5);
-  check(g.spin && drain(g).length === 0, 'the spin takes time');
-  ev = endSpin(g);
-  check(!g.spin && ev.some((e) => e.type === 'spin_end' && e.total === 0 && e.tier === 'none'), 'a dead spin ends with no win');
-  check(g.coins === RULES.startCoins - 1, 'a dead spin pays nothing');
-  force(g, [['cherry'], ['cherry'], ['cherry']]);
-  g.pull();
-  drain(g);
-  const before = g.coins;
-  ev = endSpin(g);
-  const end = ev.find((e) => e.type === 'spin_end');
-  check(end.total > 0 && near(g.coins, before + end.total, 1e-9) && end.wins[0].run === 3, 'three cherries pay when the reels stop');
-  check(g.stats.wins === 1 && g.lifetime === end.total, 'wins are counted');
-  // Out of coins: the house spots the smallest bet.
-  g.coins = 0;
-  force(g, [['bell'], ['lemon'], ['cherry']]);
-  check(g.pull() === true && g.coins === 0 && g.spin.cost === 0, 'with no coins the pull is free');
-  endSpin(g);
-  // The bet falls to what the player can afford.
-  const h = rich(6);
-  for (let i = 0; i < 5; i++) h.buyUpgrade('limit');
-  check(h.betIx === 5 && h.bet() === BETS[5], 'the bet follows the table limit up');
-  h.coins = BETS[3] + 1;
-  check(h.bet() === BETS[3], 'the bet falls to the biggest one the player can pay');
-  h.setBet(1);
-  check(h.bet() === BETS[1] && h.setBet(99) === 5, 'the player picks the bet, up to the limit');
-  // Auto spin.
-  const a = new Game(8);
-  check(a.toggleAuto(true) === false, 'no auto spin before the upgrade');
-  a.coins = 1000;
-  a.buyUpgrade('auto');
-  check(a.autoOn === true, 'buying AUTO SPIN turns it on');
-  a.step(30);
-  check(a.spins > 10, `auto spin pulls by itself (${a.spins} spins in 30 s)`);
-  a.toggleAuto(false);
-  const n = a.spins;
-  a.step(10);
-  check(a.spins <= n + 1, 'auto spin can be turned off');
-  // Win tiers compare a win with the average win.
-  const t = rich(9);
-  force(t, [['seven'], ['seven'], ['seven']]);
-  t.pull();
-  const big = endSpin(t).find((e) => e.type === 'spin_end');
-  check(big.tier === 'insane' || big.tier === 'mega', `three sevens are a huge win (${big.tier})`);
-}
-
-// ---------------------------------------------------------------- meltdown and jackpot
-section('meltdown and jackpot');
-{
-  const g = rich(10);
-  g.buyUpgrade('stage');
-  drain(g);
-  const fire3 = [['fire', 'cherry', 'bell'], ['fire', 'lemon', 'gem'], ['fire', 'bell', 'crown']];
-  const dud = [['cherry', 'lemon', 'bell'], ['gem', 'crown', 'seven'], ['cherry', 'lemon', 'bell']];
-  const hit = [['cherry', 'lemon', 'bell'], ['cherry', 'crown', 'seven'], ['cherry', 'lemon', 'bell']];
-  force(g, fire3, hit, dud, fire3);
-  g.pull();
-  let ev = endSpin(g);
-  const start = ev.find((e) => e.type === 'melt_start');
-  check(start && start.spins === RULES.meltSpins && start.mult === RULES.meltMult, '3 FIRE start a MELTDOWN of free spins');
-  check(g.wantsAuto(), 'meltdown spins run by themselves');
-  const coins = g.coins;
-  g.pull();
-  check(g.coins === coins && g.spin.free, 'a meltdown spin is free');
-  ev = endSpin(g);
-  const e2 = ev.find((e) => e.type === 'spin_end');
-  check(e2.meltMult === RULES.meltMult && near(e2.total, e2.wins[0].pay * RULES.meltMult, 1e-9), 'meltdown wins are multiplied');
-  check(g.melt.left === RULES.meltSpins - 1, 'the meltdown counts down');
-  g.pull();
-  endSpin(g);
-  g.pull();
-  ev = endSpin(g);
-  check(ev.some((e) => e.type === 'melt_more') && g.melt.left === RULES.meltSpins - 3 + RULES.meltRetrigger, '3 FIRE during a meltdown add spins');
-  let guard = 0;
-  let ended = null;
-  g.rollGrid = () => dud;
-  while (g.melt.left > 0 && guard++ < 100) { g.pull(); ended = endSpin(g).find((e) => e.type === 'melt_end') || ended; }
-  check(ended && ended.total > 0 && g.melt.left === 0 && g.stats.meltdowns === 1, 'the meltdown ends and reports what it paid');
-  check(!g.wantsAuto(), 'after the meltdown the lever waits for the player again');
-  const more = fireChance(STAGES[1], 4, STAGES[1].fire * 1.4) / fireChance(STAGES[1], 4, STAGES[1].fire);
-  check(more > 1.5, 'more FIRE weight means more meltdowns');
-  for (const st of STAGES.slice(1)) { const p = fireChance(st, WILD.w, st.fire); check(p > 1 / 200 && p < 1 / 50, `${st.id}: a meltdown about every ${(1 / p).toFixed(0)} spins`); }
-
-  const j = rich(12);
-  const pot0 = j.pot;
-  force(j, [['bell'], ['lemon'], ['cherry']]);
-  j.pull();
-  endSpin(j);
-  check(j.pot > pot0, 'every spin feeds the JACKPOT pot');
-  const pot1 = j.pot;
-  force(j, [['seven'], ['seven'], ['bell']]);
-  j.pull();
-  const je = endSpin(j).find((e) => e.type === 'spin_end');
-  check(je.jackpot > pot1 && j.stats.jackpots === 1 && je.total > je.jackpot, 'a win with sevens also pays the pot');
-  check(j.pot < je.jackpot, 'the pot starts over');
-}
-
-// ---------------------------------------------------------------- upgrades
-section('upgrades');
-{
-  const g = new Game(13);
-  check(!g.canBuy('stage') && g.buyUpgrade('stage') === false, 'no upgrade without the coins');
-  g.coins = 1e40;
-  for (const u of UPGRADES) {
-    const c0 = g.upgradeCost(u.id);
-    check(c0 > 0 && Number.isFinite(c0), `${u.id} has a price`);
-    check(g.buyUpgrade(u.id) === true && g.up[u.id] === 1, `${u.id} can be bought`);
-    if (u.max > 1) check(g.upgradeCost(u.id) > c0, `${u.id} costs more each level`);
+  // a machine full of the heaviest prizes of one machine stays inside the scene's budget
+  for (const m of MACHINES) {
+    const tris = m.prizes.map((p) => plushGeometry(p.id).triangles).sort((a, b) => b - a);
+    const avg = tris.reduce((a, b) => a + b, 0) / tris.length;
+    check(avg * (RULES.capacity + RULES.overflow) < 330e3, `${m.id}: a full machine is about ${Math.round(avg * 40 / 1000)}K triangles of plush`);
   }
-  const ev = drain(g);
-  check(ev.filter((e) => e.type === 'upgrade').length === UPGRADES.length && ev.some((e) => e.type === 'stage'), 'upgrades and the new machine are announced');
-  check(g.cols === STAGES[1].cols && g.rows === STAGES[1].rows, 'BIGGER MACHINE changes the grid');
-  const h = rich(14);
-  const t0 = h.spinTime();
-  const ev0 = h.ev();
-  const m0 = h.meltChance();
-  h.buyUpgrade('speed');
-  h.buyUpgrade('juice');
-  h.buyUpgrade('wild');
-  check(h.spinTime() < t0, 'GREASED REELS make spins faster');
-  check(h.ev() > ev0 * 1.1, 'JUICIER FRUIT and WILDER WILDS raise the return');
-  h.buyUpgrade('stage');
-  const m1 = h.meltChance();
-  h.buyUpgrade('fire');
-  check(h.meltChance() > m1 && m1 > m0, 'HOT SAUCE means more meltdowns');
-  const s0 = h.meltSpins(); const x0 = h.meltMult(); const p0 = h.potFeed();
-  h.buyUpgrade('fuse'); h.buyUpgrade('heat'); h.buyUpgrade('pot');
-  check(h.meltSpins() > s0 && h.meltMult() > x0 && h.potFeed() > p0, 'meltdown and pot upgrades work');
-  for (const u of UPGRADES) while (h.up[u.id] < u.max) h.buyUpgrade(u.id);
-  check(UPGRADES.every((u) => h.upgradeCost(u.id) === Infinity && !h.canBuy(u.id)), 'a maxed upgrade cannot be bought');
-  check(h.spinTime() >= RULES.minSpinTime, 'spins never get faster than the floor');
+  console.log(`   biggest plush: ${most} triangles`);
 }
 
-// ---------------------------------------------------------------- crates
+// ---------------------------------------------------------------- physics
+section('physics');
+{
+  const pit = new Pit();
+  const a = pit.add('bear', 0.46, 1, 1, 3, 0);
+  for (let i = 0; i < 240; i++) pit.step(1 / 60);
+  check(near(a.y, 0.46, 0.03) && Math.abs(a.x - 1) < 0.05, `a prize falls and rests on the floor (y ${a.y.toFixed(2)})`);
+  check(a.asleep, 'and falls asleep');
+  const b = pit.add('bear', 0.46, 1, 1, 3, 0.05);
+  for (let i = 0; i < 300; i++) pit.step(1 / 60);
+  check(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) >= 0.9, `two prizes do not sink into each other (${Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z).toFixed(2)} apart)`);
+  // a pile stays in the box and out of the walls
+  const pile = new Pit();
+  for (let i = 0; i < 40; i++) pile.add('bear', 0.46 + (i % 5) * 0.06, 1, -0.5 + (i % 5) * 0.6, 1 + i * 0.5, -1.5 + (i % 4) * 0.7);
+  let won = 0;
+  for (let i = 0; i < 900; i++) { pile.step(1 / 60); won += pile.fallen.length; }
+  const inBox = pile.bodies.every((p) => Math.abs(p.x) <= BOX.w / 2 - p.r + 0.02 && Math.abs(p.z) <= BOX.d / 2 - p.r + 0.02 && p.y >= p.r - 0.03 && p.y < BOX.top + 2);
+  check(inBox, '40 prizes poured in stay inside the box');
+  check(pile.bodies.length + won === 40, `none is lost (${pile.bodies.length} in the box, ${won} down the chute)`);
+  check(pile.bodies.filter((p) => !p.asleep).length <= 3, `the pile comes to rest (${pile.bodies.filter((p) => !p.asleep).length} still awake after 15 s)`);
+  // the chute
+  const ch = new Pit();
+  ch.add('bear', 0.46, 1, BOX.home.x, 2.5, BOX.home.z);
+  let fell = null;
+  for (let i = 0; i < 240 && !fell; i++) { ch.step(1 / 60); if (ch.fallen.length) fell = ch.fallen[0]; }
+  check(fell && ch.bodies.length === 0, 'a prize dropped over the chute falls through and is taken out');
+  check(overChute(BOX.home.x, BOX.home.z) && !overChute(0, 0) && !overChute(-2, 0) && FENCE.length === 2, 'the chute is the front left corner, fenced on two sides');
+  const fence = new Pit();
+  const f = fence.add('bear', 0.46, 1, BOX.chute.x1 + 0.6, 0.46, 1.6, -3, 0, 0);
+  for (let i = 0; i < 240; i++) fence.step(1 / 60);
+  check(fence.bodies.length === 1 && f.x > BOX.chute.x1, 'a prize rolling along the floor is stopped by the fence');
+  // same input, same result
+  const sim = () => { const p = new Pit(); for (let i = 0; i < 20; i++) p.add('bear', 0.5, 1, (i % 5) * 0.5 - 1, 1 + i * 0.4, (i % 3) * 0.5 - 0.5); for (let i = 0; i < 400; i++) p.step(1 / 60); return p.bodies.map((q) => `${q.x.toFixed(6)},${q.y.toFixed(6)},${q.z.toFixed(6)}`).join(';'); };
+  check(sim() === sim(), 'the physics is deterministic');
+}
+
+// ---------------------------------------------------------------- the claw
+section('the claw');
+{
+  const g = new Game(1);
+  check(g.coins === RULES.startCoins && g.machine === 0 && g.unlocked() === 1, 'a new game starts with nothing on machine 1');
+  check(g.pit.bodies.length === RULES.startPile && g.pit.bodies.every((b) => PRIZE_BY_ID[b.id].tier === 0 && 'CU'.includes(PRIZE_BY_ID[b.id].rarity)), `the machine starts with ${RULES.startPile} common and uncommon prizes`);
+  check(g.claw.phase === 'ready' && near(g.claw.x, BOX.home.x, 1e-9) && near(g.claw.y, BOX.top, 1e-9), 'the claw waits over the chute');
+  check(!g.canDrop() && g.drop() === false, 'it may not go down into the chute');
+  check(g.exposed().length >= 4, `some prizes are in reach (${g.exposed().length})`);
+  const t = g.pickTarget();
+  check(!!t && g.holdWord(PRIZE_BY_ID[t.id]) !== 'heavy', 'there is a prize worth going for that this claw can hold');
+  const t0 = g.time;
+  const ev = grabAt(g, t);
+  const types = ev.map((e) => e.type);
+  check(types.includes('drop') && types.includes('land') && types.includes('grab'), `the claw goes down, lands and grabs (${[...new Set(types)].join(' ')})`);
+  const grab = ev.find((e) => e.type === 'grab');
+  check(grab && grab.uid === t.uid && grab.c > 0.8 && grab.hold >= 1, `a centred grab holds (centring ${grab && grab.c.toFixed(2)}, hold ${grab && grab.hold.toFixed(2)})`);
+  const won = ev.find((e) => e.type === 'won');
+  check(won && won.id === t.id && won.isNew && !won.lucky && won.value > 0, 'the prize is carried to the chute and won');
+  check(types.indexOf('release') > types.indexOf('grab') && types.indexOf('won') > types.indexOf('release'), 'grab, release, won in that order');
+  check(g.coins === won.value && g.loot[t.id] === 1 && g.stats.won === 1 && g.stats.grabs === 1, 'it pays coins and joins the collection');
+  check(g.claw.phase === 'ready' && g.claw.open === 1 && g.claw.held === null, 'the claw is open and ready again');
+  const cycle = g.time - t0;
+  check(cycle > 2.5 && cycle < 9, `one grab takes ${cycle.toFixed(1)} s`);
+
+  // a miss
+  const m = new Game(2);
+  m.pit.clear();
+  m.aimAt(1.5, -1, true);
+  const mev = run(m, 20, (x) => x.claw.phase === 'ready' && x.claw.tx === null && x.time > 0.3).map((e) => e.type);
+  check(mev.includes('miss') && !mev.includes('grab') && m.stats.misses === 1, 'closing on nothing is a miss');
+  check(near(m.claw.x, BOX.home.x, 1e-6), 'and the claw comes home');
+
+  // steering
+  const s = new Game(3);
+  s.steer(1, 0); run(s, 1);
+  check(s.claw.x > BOX.home.x + 1 && s.claw.vx > 0, 'the stick moves the claw');
+  check(Math.hypot(s.claw.sx, s.claw.sz) > 0.005, 'and the head swings behind');
+  s.steer(0, 0); run(s, 6);
+  check(s.claw.vx === 0 && Math.hypot(s.claw.sx, s.claw.sz) < 0.02, 'letting go stops it and the swing dies down');
+  s.steer(1, -1); run(s, 6);
+  check(near(s.claw.x, BOX.w / 2 - BOX.reach, 1e-6) && near(s.claw.z, -(BOX.d / 2 - BOX.reach), 1e-6), 'the rail ends before the glass');
+  s.steer(0, 0);
+  check(s.aimAt(0, 0, false) && s.claw.tx === 0, 'the claw can be sent to a spot');
+  run(s, 6, (x) => x.claw.tx === null);
+  check(Math.hypot(s.claw.x, s.claw.z) < 0.03 && s.claw.phase === 'ready', 'and stops there without going down');
+  check(s.drop() && s.claw.phase === 'down' && !s.aimAt(1, 1) && !s.drop(), 'DROP sends it down; it cannot be sent anywhere on the way');
+
+  // weight against grip
+  const h = at(1, 4);
+  const common = MACHINES[1].prizes.find((p) => p.rarity === 'C');
+  const legend = MACHINES[1].prizes.find((p) => p.rarity === 'L');
+  h.up.grip = h.gripNeeded(1);
+  check(h.hold(common, 0.55).ratio >= 1 && h.holdWord(common) === 'solid', 'with the grip a machine asks for, its commons hold');
+  check(h.hold(legend, 1).ratio < h.hold(common, 1).ratio, 'a legendary is heavier');
+  check(h.hold(common, 1).force > h.hold(common, 0).force, 'a centred grab holds better');
+  h.up.grip = 0;
+  check(h.holdWord(common) === 'heavy', 'with no grip upgrades the next machine is too heavy');
+  h.pit.clear();
+  const body = h.pit.add(common.id, prizeR(common), prizeWeight(common), 1, 0.46, -1);
+  for (let i = 0; i < 60; i++) h.pit.step(1 / 60);
+  const sev = grabAt(h, body).map((e) => e.type);
+  check(sev.includes('grab') && sev.includes('slip') && !sev.includes('won') && h.stats.slips === 1, 'a prize that is too heavy slides out on the way');
+  check(h.pit.bodies.includes(body) && !body.held, 'and lands back in the machine');
+  const before = h.grip();
+  h.up.grip = 5;
+  check(near(h.grip(), before * UPGRADE_BY_ID.grip.per ** 5, 1e-9), 'IRON GRIP multiplies the grip');
+
+  // a lucky drop: a prize pushed into the chute pays too
+  const l = new Game(5);
+  l.pit.clear();
+  l.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  const lev = run(l, 4, (x) => x.stats.won > 0);
+  const lw = lev.find((e) => e.type === 'won');
+  check(lw && lw.lucky && l.stats.lucky === 1 && l.coins > 0, 'a prize that falls in by itself is a LUCKY DROP and pays');
+
+  // upgrades that change the claw
+  const u = rich(6);
+  const sp = u.speedMult(); const gr = u.grabR(); const dmp = u.swayDamp(); const gn = u.swayGain();
+  u.up.speed = 4; u.up.wide = 3; u.up.steady = 3;
+  check(near(u.speedMult(), sp * (1 + 4 * UPGRADE_BY_ID.speed.per), 1e-9) && near(u.grabR(), gr * 1.3, 1e-9), 'TURBO MOTOR and BIG CLAW do what they say');
+  check(u.swayDamp() > dmp && u.swayGain() < gn && u.swayGain() > 0, 'STEADY CABLE calms the swing');
+  u.up.steady = UPGRADE_BY_ID.steady.max;
+  check(u.swayGain() > 0, 'even a maxed cable still swings a little');
+}
+
+// ---------------------------------------------------------------- AUTO CLAW
+section('AUTO CLAW');
+{
+  const g = new Game(7);
+  run(g, 10);
+  check(g.stats.drops === 0, 'without the upgrade the claw waits for the player');
+  g.coins = 1e9; g.buyUpgrade('auto'); g.up.grip = 3; drain(g);
+  check(g.up.auto === 1 && g.autoOn, 'buying AUTO CLAW turns it on');
+  run(g, 60);
+  check(g.stats.won >= 4, `it wins prizes by itself (${g.stats.won} in a minute)`);
+  check(g.toggleAuto() && !g.autoOn, 'it can be switched off');
+  const n = g.stats.drops;
+  run(g, 20, (x) => x.claw.phase === 'ready' && x.claw.tx === null);
+  run(g, 10);
+  check(g.stats.drops <= n + 1, 'and then it stops');
+  const fresh = new Game(8);
+  check(!fresh.toggleAuto(), 'the toggle does nothing before the upgrade');
+  // a player on the stick keeps control
+  const p = new Game(9); p.coins = 1e9; p.buyUpgrade('auto'); drain(p);
+  p.steer(1, 0); run(p, 2);
+  check(p.stats.drops === 0, 'AUTO CLAW waits while the player steers');
+  check(RULES.autoAim[1] > RULES.autoAim[5] && RULES.autoAim.length === UPGRADE_BY_ID.auto.max + 1, 'its aim gets better with every level');
+}
+
+// ---------------------------------------------------------------- crates and odds
 section('crates');
 {
-  const g = new Game(15);
-  check(g.crateUnlocked(0) && !g.crateUnlocked(1), 'only the first crate is open at the start');
-  check(g.openCrates(1, 1) === null, 'a locked crate cannot be opened');
-  check(g.openCrates(0, 10) === null, 'opening 10 at once needs the CROWBAR');
-  g.coins = CRATES[0].base;
-  const p0 = g.cratePrice(0);
-  const drops = g.openCrates(0, 1);
-  check(drops && drops.length === 1 && g.coins === 0, 'a crate costs its price and drops one loot');
-  check(g.cratePrice(0) > p0, 'the next crate costs more');
-  { const z = rich(1); z.crates.box.bought = 200; const a = z.cratePrice(0, 1); z.crates.box.bought = 201; const r = z.cratePrice(0, 1) / a; check(r > 1 && r < 1.02, 'after the first ' + RULES.steepCrates + ' crates the price climbs slowly'); z.crates.box.bought = 58; check(near(z.cratePrice(0, 5), [58, 59, 60, 61, 62].reduce((sum, n) => { z.crates.box.bought = n; return sum + z.cratePrice(0, 1); }, 0), 0.02), 'a bulk price is the sum of single prices'); }
-  check(g.owned(drops[0].id) && drops[0].isNew && LOOT_BY_ID[drops[0].id].crate === 'box', 'the loot comes from that crate and is kept');
-  const ev = drain(g);
-  check(ev.length >= 1 && ev[0].type === 'crate' && ev[0].drops === drops, 'the crate is announced with its drops');
-  check(g.openCrates(0, 1) === null, 'no crate without the coins');
-
-  // Chances shown are the chance of one crate.
-  const h = rich(16);
-  h.up.bulk = 2;
-  const ch = h.chances();
-  check(near(Object.values(ch).reduce((a, b) => a + b, 0), 1, 1e-9), 'the chances of one crate add up to 1');
-  const seen = Object.fromEntries(RARITIES.map((r) => [r.id, 0]));
-  let pityL = 0;
-  let total = 0;
-  const kept = {};
-  for (let i = 0; i < 400; i++) {
-    for (const d of open(h, 0, 100)) { total++; if (d.pity) pityL++; else seen[d.rarity]++; }
-    for (const [id, n] of Object.entries(h.loot)) kept[id] = (kept[id] || 0) + n;
-    h.loot = {}; // luck loot would shift the chances while counting
-    h.recalc();
-  }
-  h.loot = kept;
-  h.recalc();
-  for (const r of ['C', 'U', 'R', 'E']) check(near(seen[r] / total, ch[r], 0.08), `${r}: ${(100 * seen[r] / total).toFixed(2)}% of crates, shown ${(100 * ch[r]).toFixed(2)}%`);
-  check(seen.L / total > ch.L * 0.6 && seen.L / total < ch.L * 1.2, `legendary by chance: ${(100 * seen.L / total).toFixed(2)}%, shown ${(100 * ch.L).toFixed(2)}%`);
-  check(pityL > 0, 'the legendary pity fires sometimes');
-  check(h.distinct(0) === REGULAR_PER_CRATE && h.setOf(0) === 'full', 'many crates complete the set');
-  check(h.stats.rarity.M >= 1 && h.owned('toilet'), 'the mythic shows up within thousands of crates');
-  check(h.stats.luckiest && h.stats.luckiest.chance <= ch.L, 'the luckiest drop is remembered');
-  check(h.level('paperclip') === RULES.maxLootLevel, 'copies level loot up, to the cap');
-  check(lootLevel(1) === 1 && lootLevel(2) === 2 && lootLevel(3) === 2 && lootLevel(4) === 3 && copiesFor(4) === 8, 'levels double: 1, 2, 4, 8 copies');
-
-  // Pity: a legendary within 60 crates of one kind, however bad the luck.
-  const p = rich(17);
-  p.rng.next = () => 0.999;
-  let gotL = -1;
-  for (let i = 1; i <= RULES.legendPity && gotL < 0; i++) if (open(p, 0, 1)[0].rarity === 'L') gotL = i;
-  check(gotL === RULES.legendPity, `the worst luck still finds the legendary on crate ${RULES.legendPity}`);
-  p.crates.box.dryM = RULES.mythicPity - 1;
-  check(open(p, 0, 1)[0].rarity === 'M', 'the mythic pity works too');
-
-  // Sets and the next crate.
-  const s = rich(18);
-  const evs = [];
-  while (s.distinct(0) < REGULAR_PER_CRATE) { open(s, 0, 1); evs.push(...drain(s)); }
-  const sets = evs.filter((e) => e.type === 'set').map((e) => e.kind);
-  check(sets[0] === 'set' && sets[1] === 'full' && sets.length === 2, 'SET at 7 loot, FULL SET at 13');
-  check(evs.filter((e) => e.type === 'crate_unlock').length === 1 && s.crateUnlocked(1) && !s.crateUnlocked(2), '7 different loot unlock the next crate');
-  check(s.b.sets === RULES.setFullMult, 'a FULL SET multiplies payouts');
-  // LUCKY GLOVES.
-  const l = rich(19);
-  const c0 = l.chances();
-  for (let i = 0; i < 10; i++) l.buyUpgrade('luck');
-  const c1 = l.chances();
-  check(c1.L > c0.L * 1.5 && c1.M > c0.M * 1.5 && c1.C < c0.C && near(Object.values(c1).reduce((a, b) => a + b, 0), 1, 1e-9), 'LUCKY GLOVES raise the rare chances');
-  // The ending.
-  const e = rich(20);
-  e.up.bulk = 2;
-  let ending = 0;
-  for (let t = 0; t < CRATES.length; t++) { let guard = 0; while (e.distinct(t) < REGULAR_PER_CRATE && guard++ < 50) { check(e.crateUnlocked(t), `crate ${t} is open when its turn comes`); open(e, t, 100); ending += drain(e).filter((x) => x.type === 'ending').length; } }
-  check(e.ended && ending === 1 && e.distinctAll() === TOTAL_REGULAR, 'all 78 regular loot end the game, once');
-  open(e, 0, 100);
-  check(drain(e).every((x) => x.type !== 'ending'), 'the ending is not announced twice');
+  const g = rich(10);
+  const ch = g.chances('crate');
+  check(near(Object.values(ch).reduce((a, b) => a + b, 0), 1, 1e-9), 'the chances of one crate prize add up to 1');
+  for (const r of RARITIES) check(near(ch[r.id], r.chance, 1e-9), `${r.name}: ${trim(ch[r.id] * 100, 3)}% before any luck`);
+  const fr = g.chances('free');
+  check(fr.E === 0 && fr.L === 0 && fr.M === 0 && near(fr.C + fr.U + fr.R, 1, 1e-9), 'free prizes are never epic or better');
+  g.crates.dryL = RULES.legendPity - 2; g.crates.dryM = 800;
+  const same = g.chances('crate');
+  check(near(same.L, ch.L, 1e-12) && near(same.M, ch.M, 1e-12), 'the odds shown never have pity folded in');
+  // buying
+  const c = new Game(11);
+  check(!c.canCrate(1) && !c.buyCrate(1), 'no coins, no crate');
+  c.coins = 1000;
+  const price = c.cratePrice(1);
+  check(near(price, MACHINES[0].crate, 1e-9) && c.bulkSizes().join() === '1', 'the first crate costs the list price; one at a time');
+  check(c.buyCrate(1), 'a crate can be bought');
+  const ev = drain(c);
+  const ce = ev.find((e) => e.type === 'crate');
+  check(ce && ce.n === 1 && ce.drops.length === RULES.crateSize && near(ce.price, price, 1e-9) && ce.drops.every((id) => PRIZE_BY_ID[id].tier === 0), 'it holds 5 prizes of this machine');
+  check(near(c.coins, 1000 - price, 1e-9) && c.crates.bought[0] === 1 && near(c.cratePrice(1), price * RULES.crateGrowth, 1e-9), 'it is paid for and the next one costs 4% more');
+  check(c.inside() === RULES.startPile + RULES.crateSize, 'its prizes are on the way');
+  const sp = run(c, 3).filter((e) => e.type === 'spawn' && e.from === 'crate');
+  check(sp.length === RULES.crateSize && sp.map((e) => e.id).join() === ce.drops.join(), 'and fall into the machine one after the other');
+  check(!c.buyCrate(3), 'three at once needs the FORKLIFT');
+  c.up.bulk = 1; c.coins = 1e9;
+  check(c.bulkSizes().join() === '1,3' && near(c.cratePrice(3), c.cratePrice(1) * (1 + RULES.crateGrowth + RULES.crateGrowth ** 2), 1e-9), 'three crates cost three rising prices');
+  check(c.buyCrate(3) && c.crates.bought[0] === 4, 'and can be bought at once');
+  // a full machine
+  const f = rich(12);
+  let bought = 0;
+  while (f.buyCrate(1)) bought++;
+  check(bought === Math.floor((RULES.capacity - RULES.startPile) / RULES.crateSize) && !f.crateFits(1), `a machine takes ${RULES.capacity} prizes: ${bought} crates fit at the start`);
+  // pity
+  const p = rich(13);
+  p.crates.dryL = RULES.legendPity - 1;
+  check(PRIZE_BY_ID[p.roll('crate')].rarity === 'L' && p.crates.dryL === 0, `a legendary is certain within ${RULES.legendPity} crate prizes`);
+  p.crates.dryM = RULES.mythicPity - 1;
+  check(PRIZE_BY_ID[p.roll('crate')].rarity === 'M' && p.crates.dryM === 0 && p.crates.dryL === 0, `a mythic within ${fmt(RULES.mythicPity)}`);
+  p.crates.dryL = RULES.legendPity - 1;
+  check(PRIZE_BY_ID[p.roll('free')].rarity !== 'L' && p.crates.dryL === RULES.legendPity - 1, 'free prizes do not touch the pity');
+  // the rolls follow the odds
+  const r = rich(14);
+  const seen = { C: 0, U: 0, R: 0, E: 0, L: 0, M: 0 };
+  const N = 60000;
+  for (let i = 0; i < N; i++) { r.crates.dryL = 0; r.crates.dryM = 0; seen[PRIZE_BY_ID[r.roll('crate')].rarity]++; }
+  for (const id of ['C', 'U', 'R', 'E', 'L']) check(near(seen[id] / N, ch[id], 0.012) || Math.abs(seen[id] / N - ch[id]) < ch[id] * 0.12, `${id}: rolled ${(seen[id] / N * 100).toFixed(2)}% of ${N} (odds ${(ch[id] * 100).toFixed(2)}%)`);
+  check(seen.M >= 12 && seen.M <= 55, `mythic: ${seen.M} in ${N} (about 30 expected)`);
+  // luck
+  const k = rich(15);
+  k.up.luck = UPGRADE_BY_ID.luck.max;
+  const lucky = k.chances('crate');
+  check(lucky.L > ch.L * 2 && lucky.M > ch.M && lucky.M < ch.M * 2.5 && lucky.C < ch.C && near(Object.values(lucky).reduce((a, b) => a + b, 0), 1, 1e-9), `LUCKY STOCK maxed: legendary ${(lucky.L * 100).toFixed(2)}%, mythic 1 in ${Math.round(1 / lucky.M)}`);
+  // discounts and free crates
+  const d = rich(16);
+  const full = d.cratePrice(1);
+  give(d, 'piglet', 1);
+  check(near(d.cratePrice(1), full * (1 - 0.015), 1e-9), 'Hamlet makes crates 1.5% cheaper');
+  give(d, 'reaper', 1);
+  check(d.b.refund === 8, 'Mr. Scythe: 8% of crates are free');
+  d.loot.reaper = 1e6; d.recalc();
+  check(d.b.refund <= 50, 'free crates stop at 50%');
 }
 
-// ---------------------------------------------------------------- loot effects
-section('loot effects');
+// ---------------------------------------------------------------- stock
+section('stock');
 {
-  const give = (id, n = 1) => { const g = rich(21); g.loot[id] = n; g.recalc(); return g; };
-  const base = rich(21);
-  check(near(give('soap').payMult(), 1.05, 1e-9), 'pay loot raises every payout');
-  check(near(give('soap', 4).payMult(), 1.15, 1e-9), 'a level 3 loot counts three times');
-  check(give('paperclip').payOf('cherry', 3) > base.payOf('cherry', 3) * 1.2 && give('paperclip').payOf('lemon', 3) === base.payOf('lemon', 3), 'symbol loot raises one symbol');
-  check(give('battery').spinTime() < base.spinTime(), 'speed loot makes spins faster');
-  check(give('key').cratePrice(2) < base.cratePrice(2) * 0.99, 'discount loot makes crates cheaper');
-  check(give('magnet').ev() > base.ev(), 'wild loot raises the return');
-  check(give('flashlight').chances().L > base.chances().L, 'luck loot raises rare chances');
-  check(give('plunger').potFeed() > base.potFeed(), 'pot loot fills the pot faster');
-  check(give('sparkler').meltSpins() === base.meltSpins() + 1 && give('comet').meltMult() === base.meltMult() + 1, 'fuse and heat loot change the meltdown');
-  check(give('mirrorball').meltMult() === base.meltMult() * 2, 'the Mirror Ball doubles the meltdown multiplier');
-  check(give('toilet').payMult() === 2 && give('milkyway').payMult() === 3, 'mythics double and the Milky Way triples every payout');
-  const two = give('toilet'); two.loot.unicorn = 1; two.recalc();
-  check(two.payMult() === 4, 'two mythics multiply together');
-  const st = base.up.stage;
-  const jk = give('joker'); jk.up.stage = 3; jk.recalc();
-  const nj = rich(21); nj.up.stage = 3; nj.recalc();
-  check(jk.ev() > nj.ev() * 1.3, 'the Ace Up The Sleeve makes WILD count double');
-  const G = [['cherry', 'bell', 'gem'], ['wild', 'lemon', 'crown'], ['cherry', 'seven', 'lemon'], ['bell', 'gem', 'crown'], ['bell', 'gem', 'crown']];
-  check(jk.evaluate(G, 1)[0].ways === 2 && nj.evaluate(G, 1)[0].ways === 1, 'a doubled WILD doubles the ways');
-  check(st === 0, 'a new game starts on the first machine');
-  // Stone Face: a dead spin gives the bet back.
-  const mo = give('moai'); mo.coins = 100;
-  force(mo, [['bell'], ['lemon'], ['cherry']]);
-  mo.pull();
-  const me = endSpin(mo).find((x) => x.type === 'spin_end');
-  check(mo.coins === 100 && me.refund === 1, 'the Stone Face refunds a dead spin');
-  // Loaded Die: every 7th spin pays triple.
-  const di = give('die');
-  di.rollGrid = () => [['cherry'], ['cherry'], ['cherry']];
-  const pays = [];
-  for (let i = 0; i < 7; i++) { di.pull(); pays.push(endSpin(di).find((x) => x.type === 'spin_end')); }
-  check(pays[6].lucky === 3 && near(pays[6].total, pays[0].total * 3, 1e-9) && pays[5].lucky === 0, 'the Loaded Die triples every 7th spin');
-  // Twins.
-  const tw = give('pinata', 64); tw.up.bulk = 2;
-  const tdrops = []; for (let i = 0; i < 20; i++) tdrops.push(...open(tw, 0, 100));
-  const share = tdrops.filter((d) => d.twin).length / tdrops.length;
-  check(near(share, tw.b.twin / 100, 0.25), `twin loot gives a bonus copy ${(100 * share).toFixed(0)}% of the time`);
-  // Every loot does something.
-  for (const l of LOOT) {
-    const g = give(l.id);
-    const b = g.b; const z = base.b;
-    const changed = b.pay !== z.pay || Object.keys(b.sym).length > 0 || b.wild !== z.wild || b.fire !== z.fire || b.speed !== z.speed || b.pot !== z.pot || b.luck !== z.luck
-      || b.discount !== z.discount || b.twin !== z.twin || b.offline !== z.offline || b.fuse !== z.fuse || b.heat !== z.heat || b.meltx !== z.meltx || b.seventh !== z.seventh
-      || b.refund !== z.refund || b.wildFactor !== z.wildFactor || b.mega !== z.mega;
-    check(changed, `${l.id} changes something`);
-  }
+  const g = new Game(17);
+  g.pit.clear();
+  const ev = run(g, RULES.trickleEvery * 3 + 1);
+  const free = ev.filter((e) => e.type === 'spawn' && e.from === 'free');
+  check(free.length >= 3 && g.stats.free === free.length, `an empty machine gets a free prize every ${RULES.trickleEvery} s`);
+  const full = new Game(18);
+  for (let i = 0; i < 6; i++) full.spawn('bear', 'free');
+  drain(full);
+  check(full.inside() >= full.trickleCap(), 'with enough prizes inside');
+  const fev = run(full, RULES.trickleEvery * 3 + 1).filter((e) => e.type === 'spawn');
+  check(fev.length === 0, 'the PRIZE GUY waits');
+  const up = rich(19);
+  const e0 = up.trickleEvery(); const c0 = up.trickleCap();
+  up.up.restock = 4;
+  check(up.trickleEvery() < e0 * 0.6 && up.trickleCap() === c0 + 4, 'PRIZE GUY upgrades: faster, and more fit');
+  // never stuck: a machine with only prizes that are too heavy gets a light one
+  const s = at(2, 20);
+  s.up.grip = s.gripNeeded(2);
+  s.pit.clear();
+  const heavy = MACHINES[2].prizes.find((p) => p.rarity === 'M');
+  for (let i = 0; i < s.trickleCap() + 2; i++) s.pit.add(heavy.id, prizeR(heavy), prizeWeight(heavy), -0.5 + (i % 4) * 0.9, 1 + i * 0.3, -1.5 + (i % 3) * 1.2);
+  run(s, 3);
+  check(s.holdable() === 0, 'a machine full of prizes this claw cannot hold');
+  const sev = run(s, s.trickleEvery() * 3 + 1).filter((e) => e.type === 'spawn');
+  check(sev.length >= 2 && sev.every((e) => PRIZE_BY_ID[e.id].rarity === 'C'), 'still gets light prizes, so the player is never stuck');
 }
 
-// ---------------------------------------------------------------- saving and time away
+// ---------------------------------------------------------------- pay and the collection
+section('pay and the collection');
+{
+  const g = new Game(21);
+  const bear = PRIZE_BY_ID.bear;
+  check(g.valueOf(bear) === 1 && prizeBase(PRIZE_BY_ID.corgi) === 40 && prizeBase(PRIZE_BY_ID.fish) === 20, 'a common of machine 1 pays 1 coin, its legendary 40, a common of machine 2 pays 20');
+  g.up.value = 3;
+  check(near(g.valueOf(bear), UPGRADE_BY_ID.value.per ** 3, 1e-9), 'PRICE TAGS multiply the pay');
+  g.up.value = 0;
+  give(g, 'bear');
+  check(near(g.valueOf(bear), 1.06, 1e-9) && near(g.valueOf(PRIZE_BY_ID.fish), 20, 1e-9), 'Beary: prizes of its machine pay +6%, the others do not');
+  give(g, 'bear'); // 2 copies: level 2
+  check(g.level('bear') === 2 && near(g.valueOf(bear), 1.12, 1e-9), 'two copies: level 2, the bonus doubles');
+  give(g, 'pup');
+  check(near(g.valueOf(PRIZE_BY_ID.fish), 20 * 1.015, 1e-9), 'Biscuit: all prizes pay +1.5%');
+  // sets
+  const s = new Game(22);
+  const reg = MACHINES[0].prizes.filter((p) => p.rarity !== 'M');
+  const plain = () => { const b = s.b; return b.sets; };
+  for (let i = 0; i < RULES.setNeed - 1; i++) give(s, reg[i].id);
+  check(plain() === 1 && s.setOf(0) === RULES.setNeed - 1, 'six different prizes: no set yet');
+  give(s, reg[RULES.setNeed - 1].id);
+  check(plain() === RULES.setMult, `seven of eleven: a SET, everything pays x${RULES.setMult}`);
+  for (let i = RULES.setNeed; i < reg.length; i++) give(s, reg[i].id);
+  check(plain() === RULES.fullMult && s.setOf(0) === REGULAR_PER_MACHINE, `all eleven: a FULL SET, x${RULES.fullMult} instead`);
+  give(s, 'goldbear');
+  check(s.setOf(0) === REGULAR_PER_MACHINE && s.distinct() === 11 && s.distinctAll() === 12 && s.b.mega === 2, 'the mythic is not part of the set; it doubles all pay');
+  // set events come from winning
+  const w = new Game(23);
+  for (let i = 0; i < RULES.setNeed - 1; i++) give(w, reg[i].id);
+  w.pit.clear();
+  w.pit.add(reg[RULES.setNeed - 1].id, 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  const wev = run(w, 4, (x) => x.stats.won > 0);
+  check(wev.some((e) => e.type === 'set' && e.kind === 'set' && e.machine === 0), 'winning the seventh prize announces the SET');
+  // twin, every tenth, caps
+  const t = new Game(24);
+  t.loot.redpanda = 1e9; t.loot.cake = 1e9; t.loot.hydra = 1e9; t.recalc();
+  check(t.b.twin === 75, 'twin pay stops at 75%');
+  const te = new Game(25);
+  give(te, 'corgi');
+  check(te.b.tenth === 5, 'Sir Loaf: every 10th prize pays x5');
+  give(te, 'demon');
+  check(te.b.tenth === 11, 'with Lil Hades the two add up');
+  te.count = 9; te.pit.clear();
+  te.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  const tev = run(te, 4, (x) => x.stats.won > 0).find((e) => e.type === 'won');
+  check(tev && tev.tenth && !tev.twin && near(tev.value, 11, 1e-9), 'the tenth prize is paid that way');
+  const mg = new Game(26);
+  give(mg, 'kraken'); give(mg, 'golddragon');
+  check(mg.b.magnet > 0.8 && mg.b.magnet <= 0.9 && mg.hold(bear, 0).force > new Game(26).hold(bear, 0).force, 'magnets make an off-centre grab count as centred');
+  const dc = new Game(27);
+  dc.loot.piglet = 1e9; dc.loot.toast = 1e9; dc.loot.blackhole = 1e9; dc.recalc();
+  check(dc.b.discount === 60, 'crate discounts stop at 60%');
+}
+
+// ---------------------------------------------------------------- FEVER
+section('FEVER');
+{
+  const g = new Game(28);
+  g.fever.pts = RULES.feverNeed - 1;
+  g.pit.clear();
+  g.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  const ev = run(g, 4, (x) => x.stats.won > 0);
+  const fs1 = ev.find((e) => e.type === 'fever_start');
+  check(fs1 && g.inFever() && near(fs1.time, RULES.feverTime, 1e-9) && fs1.mult === RULES.feverMult, `a full meter starts FEVER: ${RULES.feverTime} s at x${RULES.feverMult}`);
+  check(near(g.valueOf(PRIZE_BY_ID.fish), 20 * RULES.feverMult, 1e-9) && near(g.grip(), RULES.grip * RULES.feverGrip, 1e-9) && near(g.speedMult(), RULES.feverSpeed, 1e-9), 'pay, grip and speed go up');
+  const rain = run(g, 2).filter((e) => e.type === 'spawn' && e.from === 'fever');
+  check(rain.length === RULES.feverRain, `${RULES.feverRain} free prizes rain in`);
+  const pts = g.fever.pts;
+  g.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  run(g, 3, (x) => x.stats.won > 1);
+  check(g.fever.pts === pts, 'the meter does not fill during FEVER');
+  const end = run(g, RULES.feverTime + 1, (x) => !x.inFever()).find((e) => e.type === 'fever_end');
+  check(end && end.paid > 0 && !g.inFever() && g.stats.fevers === 1 && g.stats.bestFever === end.paid, 'it ends and says what it paid');
+  const u = new Game(29);
+  u.up.fever = 2;
+  check(u.feverTime() === RULES.feverTime + 4 && u.feverMult() === RULES.feverMult + 1, 'FEVER TIME upgrades make it longer and stronger');
+  check(RULES.feverPts.M > RULES.feverPts.L && RULES.feverPts.L > RULES.feverPts.C, 'rarer prizes fill the meter more');
+}
+
+// ---------------------------------------------------------------- upgrades and machines
+section('upgrades and machines');
+{
+  const g = new Game(30);
+  for (const u of UPGRADES) check(g.upgradeCost(u.id) > 0, `${u.id} has a price`);
+  check(g.blocked('grip') === 'coins' && !g.buyUpgrade('grip'), 'no coins, no upgrade');
+  g.coins = 3;
+  check(g.buyUpgrade('grip') && g.up.grip === 1 && g.coins === 0, 'IRON GRIP costs 3 coins at first');
+  check(near(g.upgradeCost('grip'), 3 * UPGRADE_BY_ID.grip.growth, 1e-9), 'and more each level');
+  check(drain(g).some((e) => e.type === 'upgrade' && e.id === 'grip' && e.level === 1), 'buying says so');
+  const r = rich(31);
+  for (const u of UPGRADES) { if (u.id === 'machine') continue; while (r.buyUpgrade(u.id)); check(r.up[u.id] === u.max && r.blocked(u.id) === 'max', `${u.id} stops at level ${u.max}`); }
+  // the next machine
+  const m = rich(32);
+  check(m.blocked('machine') === 'set', 'the next machine first needs 7 of 11 prizes of this one');
+  for (const p of MACHINES[0].prizes.slice(0, RULES.setNeed)) give(m, p.id);
+  check(m.blocked('machine') === 'grip' && m.gripNeeded(1) > 0, `then a grip that can hold its prizes (IRON GRIP level ${m.gripNeeded(1)})`);
+  m.up.grip = m.gripNeeded(1);
+  check(m.blocked('machine') === '' && m.upgradeCost('machine') === MACHINES[1].cost, 'then its price');
+  const pile0 = m.pit.bodies.map((b) => b.id).sort().join();
+  check(m.buyUpgrade('machine') && m.machine === 1 && m.unlocked() === 2, 'it opens and you stand in front of it');
+  const mev = drain(m).map((e) => e.type);
+  check(mev.includes('unlock') && mev.includes('machine'), 'with an unlock and a machine event');
+  check(m.pit.bodies.length === RULES.startPile && m.pit.bodies.every((b) => PRIZE_BY_ID[b.id].tier === 1), 'it starts with its own prizes');
+  check(m.hold(MACHINES[1].prizes[0], 0.55).ratio >= 1, 'which this claw can hold');
+  check(m.canSwitch(0) && m.setMachine(0) && m.machine === 0 && m.pit.bodies.map((b) => b.id).sort().join() === pile0, 'walking back finds the old machine as it was left');
+  check(!m.canSwitch(2) && !m.setMachine(2) && !m.setMachine(0), 'a locked machine, or the one on screen, cannot be picked');
+  m.aimAt(1, -1, true); run(m, 8, (x) => x.claw.phase !== 'ready');
+  check(m.claw.phase !== 'ready' && !m.setMachine(1), 'nor any while the claw is busy');
+  const fk = rich(40); fk.up.restock = UPGRADE_BY_ID.restock.max; fk.up.bulk = 1;
+  check(fk.trickleCap() + 3 * RULES.crateSize <= RULES.capacity, 'three crates fit a machine the PRIZE GUY has filled');
+  for (let i = 1; i < MACHINES.length; i++) check(new Game(1).gripNeeded(i) <= UPGRADE_BY_ID.grip.max - 8, `IRON GRIP has levels to spare for machine ${i + 1} (needs ${new Game(1).gripNeeded(i)})`);
+  // the last machine
+  const last = at(5, 33);
+  check(last.blocked('machine') === 'max' && last.upgradeCost('machine') === Infinity, 'after the sixth machine there is no next one');
+}
+
+// ---------------------------------------------------------------- the ending
+section('the ending');
+{
+  const g = new Game(34);
+  for (const p of PRIZES) if (p.rarity !== 'M' && p.id !== 'bear') give(g, p.id);
+  check(g.distinct() === TOTAL_REGULAR - 1 && !g.ended, 'one prize short');
+  g.pit.clear();
+  g.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  const ev = run(g, 4, (x) => x.ended);
+  check(g.ended && ev.filter((e) => e.type === 'ending').length === 1, 'winning the last regular prize is the ending');
+  g.pit.add('bear', 0.46, 1, BOX.home.x, 2, BOX.home.z);
+  check(!run(g, 4, (x) => x.stats.won > 1).some((e) => e.type === 'ending'), 'it is said once; the game goes on');
+  check(g.distinctAll() === 66, 'the six mythics are still out there');
+}
+
+// ---------------------------------------------------------------- saving
 section('saving');
 {
-  const g = new Game(22);
-  const bot = new Bot();
-  playOut(g, bot, 600);
-  const copy = Game.fromJSON(JSON.parse(JSON.stringify(g.toJSON())), 5);
-  const sorted = (o) => (o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).sort()) : o);
-  const same = (k) => JSON.stringify(sorted(copy[k])) === JSON.stringify(sorted(g[k]));
-  check(['lifetime', 'spins', 'up', 'betIx', 'autoOn', 'loot', 'crates', 'pot', 'stats', 'ended'].every(same), 'a save brings back coins, upgrades, loot and stats');
-  check(near(copy.payMult(), g.payMult(), 1e-9) && near(copy.ev(), g.ev(), 1e-9), 'a loaded game pays the same');
-  const m = new Game(23);
-  m.pull();
-  check(m.toJSON().coins === RULES.startCoins, 'a save made in the middle of a spin keeps the bet');
-  const broken = Game.fromJSON({ coins: 'lots', up: { limit: 999, stage: -3, juice: 2.7 }, loot: { soap: 3, nonsense: 9, key: -1 }, stats: null, melt: { left: 5 } }, 1);
-  check(broken.coins === RULES.startCoins && broken.up.limit === BETS.length - 1 && broken.up.stage === 0 && broken.up.juice === 2, 'a broken save is repaired');
-  check(broken.loot.soap === 3 && !('nonsense' in broken.loot) && !('key' in broken.loot) && broken.melt.left === 0 && broken.stats.wins === 0, 'unknown loot and bad numbers are dropped');
-  check(Game.fromJSON(null, 1).coins === RULES.startCoins && Game.fromJSON({}, 1).spins === 0, 'an empty save is a new game');
-  // An old save without a field added later still loads.
-  const old = g.toJSON(); delete old.pot; delete old.deadEma; delete old.stats.tiers;
-  const o = Game.fromJSON(old, 1);
-  check(o.pot === RULES.potSeed && o.stats.tiers.big === 0 && o.coins === old.coins, 'a save that lacks newer fields loads with defaults');
-  // Away.
-  check(new Game(1).applyOffline(3600) === null, 'no offline pay before AUTO SPIN');
-  const before = copy.coins;
-  const off = copy.applyOffline(3600);
-  check(off && off.coins > 0 && near(copy.coins, before + off.coins, 1e-9), 'an hour away pays coins');
-  const off2 = Game.fromJSON(g.toJSON(), 1).applyOffline(1e9);
-  check(off2.seconds === RULES.offlineCap, 'offline pay is capped');
-  check(copy.applyOffline(30) === null, 'a short break pays nothing');
+  const g = new Game(35);
+  playOut(g, new Bot(), 8 * 60);
+  const data = JSON.parse(JSON.stringify(g.toJSON()));
+  const b = Game.fromJSON(data, 35);
+  check(b.coins === g.coins && b.lifetime === g.lifetime && b.machine === g.machine && JSON.stringify(b.up) === JSON.stringify(g.up) && PRIZES.every((q) => (b.loot[q.id] || 0) === (g.loot[q.id] || 0)), 'coins, upgrades and the collection come back');
+  check(JSON.stringify(b.stats) === JSON.stringify(g.stats) && JSON.stringify(b.crates) === JSON.stringify(g.crates) && b.count === g.count, 'so do the stats, the crate counts and the pity');
+  const ids = (x) => [...x.pit.bodies.map((q) => q.id), ...x.queue.map((q) => q.id)].sort().join();
+  check(ids(b) === ids(g), 'the same prizes are in the machine');
+  check(b.claw.phase === 'ready' && b.claw.held === null && b.events.length === 0, 'the claw starts at rest');
+  check(near(b.payMult(0), g.payMult(0) / (g.inFever() ? g.feverMult() : 1), 1e-9), 'the bonuses are worked out again');
+  if (g.unlocked() > 1) { const other = g.machine === 0 ? 1 : 0; b.setMachine(other, true); g.setMachine(other, true); check(ids(b) === ids(g), 'the other machines kept their piles too'); }
+  // broken and old saves
+  for (const junk of [null, 5, 'x', [], {}, { coins: -5, up: { grip: 1e9, nope: 3 }, loot: { bear: -2, ghostly: 5, kitty: 2.7 }, machine: 99, piles: 'no', crates: { bought: 'x' }, stats: 7, fever: 1e9 }]) {
+    let x = null;
+    try { x = Game.fromJSON(junk, 1); } catch (e) { x = null; }
+    check(x && x.coins >= 0 && x.machine === 0 && x.pit.bodies.length > 0 && x.up.grip <= UPGRADE_BY_ID.grip.max && !x.loot.ghostly && (x.loot.bear || 0) === 0 && !x.inFever(), `a broken save (${JSON.stringify(junk).slice(0, 24)}) loads as a sane game`);
+  }
+  const old = { v: 1, coins: 5000, spins: 900, up: { limit: 3, stage: 2 }, loot: { cherry: 4 }, crates: { box: { bought: 3 } }, betIx: 2 };
+  let o = null;
+  try { o = Game.fromJSON(old, 1); } catch (e) { o = null; }
+  check(o && o.machine === 0 && o.unlocked() === 1 && o.distinctAll() === 0, 'a slot machine save does not break the claw game');
+  // piles are cleaned
+  const dirty = Game.fromJSON({ machine: 0, piles: [['bear', 'fish', 'nope', 'kitty']] }, 1);
+  check(dirty.pit.bodies.map((q) => q.id).sort().join() === 'bear,kitty', 'a pile only keeps prizes that belong to its machine');
+  // away pay
+  const a = new Game(36);
+  check(a.applyOffline(3600) === 0, 'no away pay before AUTO CLAW');
+  a.up.auto = 1; a.ema = 10;
+  check(a.applyOffline(30) === 0, 'nor for less than a minute');
+  check(near(a.applyOffline(3600), 10 * 3600 * RULES.offlineRate, 1e-9), `an hour away pays ${RULES.offlineRate * 100}% of what the machine was making`);
+  const c0 = a.coins;
+  a.applyOffline(1e9);
+  check(near(a.coins - c0, 10 * RULES.offlineCap * RULES.offlineRate, 1e-9), 'for at most 8 hours');
+  a.up.offline = 2;
+  check(near(a.applyOffline(3600), 10 * 3600 * (RULES.offlineRate + 2 * UPGRADE_BY_ID.offline.per), 1e-9), 'NIGHT SHIFT raises it');
 }
 
-// ---------------------------------------------------------------- bot games
-section('bot games');
+// ---------------------------------------------------------------- the bot plays
+section('the bot plays');
 {
-  const mm = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  const same = (seed) => { const g = new Game(seed); playOut(g, new Bot(), 6 * 60); return `${g.coins}|${g.stats.won}|${JSON.stringify(g.loot)}`; };
+  check(same(5) === same(5), 'the same seed plays the same game');
+  check(same(5) !== same(6), 'another seed plays another');
+  check(act(new Game(1), null) === false && act(new Game(1), { type: 'aim', x: 0, z: 0 }) === true, 'bot actions run on the game');
+
+  // the first minutes, by hand (no AUTO CLAW yet)
+  const g = new Game(101);
+  let firstUp = null; let auto = null; let m2 = null;
+  playOut(g, new Bot(), 12 * 60, { onEvent: (e, x) => {
+    if (e.type === 'upgrade' && firstUp === null) firstUp = x.time;
+    if (e.type === 'upgrade' && e.id === 'auto' && auto === null) auto = x.time;
+    if (e.type === 'unlock' && m2 === null) m2 = x.time;
+  } });
+  check(firstUp !== null && firstUp < 60, `the first upgrade comes in the first minute (${firstUp && firstUp.toFixed(0)} s)`);
+  check(auto !== null && auto < 8 * 60, `AUTO CLAW within 8 minutes (${auto && (auto / 60).toFixed(1)} min)`);
+  check(m2 !== null && m2 < 9 * 60, `the second machine within 9 minutes (${m2 && (m2 / 60).toFixed(1)} min)`);
+
+  // whole games
   const ends = [];
-  let lastGame = null;
-  for (let seed = 1; seed <= 6; seed++) {
-    const g = new Game(seed * 7919);
-    let bad = 0;
-    let spinEnds = 0;
-    const kinds = new Set();
-    const log = playOut(g, new Bot(), 2 * 3600, {
-      onEvent: (e) => {
-        kinds.add(e.type);
-        if (!(g.coins >= 0) || !Number.isFinite(g.coins)) bad++;
-        if (e.type === 'spin_end') { spinEnds++; if (!(e.total >= 0) || !Number.isFinite(e.total)) bad++; }
-      },
-    });
-    check(g.ended, `seed ${seed}: the bot completes the collection`);
-    check(bad === 0, `seed ${seed}: coins and wins stay sane`);
-    check(spinEnds >= g.spins - 1, `seed ${seed}: every spin ends`);
-    check(g.time >= 20 * 60 && g.time <= 80 * 60, `seed ${seed}: the game takes ${mm(g.time)} (20 to 80 minutes)`);
-    const auto = log.find((e) => e.type === 'upgrade' && e.id === 'auto');
-    check(auto && auto.t < 6 * 60, `seed ${seed}: AUTO SPIN within 6 minutes (${auto ? mm(auto.t) : 'never'})`);
-    const first = log.find((e) => e.type === 'crate_unlock');
-    check(first && first.t < 10 * 60, `seed ${seed}: the second crate opens within 10 minutes (${first ? mm(first.t) : 'never'})`);
-    check(g.up.stage === STAGES.length - 1, `seed ${seed}: the bot builds the biggest machine`);
-    check(['spin_start', 'spin_end', 'melt_start', 'melt_end', 'upgrade', 'stage', 'crate', 'set', 'crate_unlock', 'ending'].every((k) => kinds.has(k)), `seed ${seed}: every kind of event happens`);
-    check(g.stats.meltdowns > 3 && g.stats.jackpots > 0 && g.stats.tiers.big > 10, `seed ${seed}: meltdowns, jackpots and big wins happen`);
-    ends.push(g.time);
-    lastGame = g;
+  const SEEDS = [1, 2, 3, 4, 5, 6];
+  for (const seed of SEEDS) {
+    const x = new Game(seed);
+    let low = Infinity; let gap = 0; let lastWin = 0;
+    playOut(x, new Bot(), 100 * 60, { onEvent: (e, y) => { low = Math.min(low, y.coins); if (e.type === 'won') { gap = Math.max(gap, y.time - lastWin); lastWin = y.time; } } });
+    ends.push(x.time / 60);
+    const s = x.stats;
+    check(x.ended, `seed ${seed}: the bot completes the collection (${(x.time / 60).toFixed(1)} min, ${s.won} prizes, ${s.crates} crates, ${s.fevers} fevers)`);
+    check(low >= 0, `seed ${seed}: coins never go below zero`);
+    check(gap < 90, `seed ${seed}: never more than 90 s without a win (longest ${gap.toFixed(0)} s)`);
+    check(s.slips + s.misses < s.drops * 0.2, `seed ${seed}: the claw mostly brings something home (${s.slips} slips and ${s.misses} misses in ${s.drops} drops)`);
+    check(x.unlocked() === MACHINES.length && MACHINES.every((m, i) => x.setOf(i) === REGULAR_PER_MACHINE), `seed ${seed}: all six machines open, all sets full`);
+    check(s.rarity.M <= 4, `seed ${seed}: mythics stay rare (${s.rarity.M})`);
+    check(s.lucky > 0 && s.lucky < s.won * 0.25, `seed ${seed}: some lucky drops, not most (${s.lucky} of ${s.won})`);
   }
   const avg = ends.reduce((a, b) => a + b, 0) / ends.length;
-  console.log(`   bot endings: ${ends.map(mm).join(' ')} (average ${mm(avg)})`);
-  check(avg >= 30 * 60 && avg <= 60 * 60, `the average bot game takes ${mm(avg)} (30 to 60 minutes)`);
+  console.log(`   endings: ${ends.map((e) => e.toFixed(1)).join(', ')} min; average ${avg.toFixed(1)}`);
+  check(avg >= 28 && avg <= 52, `the bot completes the collection in ${avg.toFixed(1)} minutes on average (28 to 52)`);
+  check(Math.min(...ends) >= 18 && Math.max(...ends) <= 80, `no game is very short or very long (${Math.min(...ends).toFixed(1)} to ${Math.max(...ends).toFixed(1)} min)`);
 
-  // The estimate shown in the top bar is close to what the machine really earns.
-  {
-    const g = Game.fromJSON(lastGame.toJSON(), 99);
-    g.toggleAuto(true);
-    const est = g.profitPerSec();
-    const c0 = g.coins;
-    g.step(1200);
-    const real = (g.coins - c0) / 1200;
-    check(real > est * 0.4 && real < est * 2.5, `coins per second: shown ${fmt(est)}, measured ${fmt(real)}`);
-  }
+  // crates are the engine: a bot that never buys one cannot finish
+  const no = new Game(1);
+  playOut(no, new Bot({ crates: false }), 40 * 60);
+  check(!no.ended && no.stats.rarity.E + no.stats.rarity.L + no.stats.rarity.M === 0, `without crates there are no epics or better (${no.distinct()}/66 after 40 minutes)`);
 
-  // Loot is the engine: a bot that never opens a crate is far behind.
-  const a = new Game(4242);
-  const b = new Game(4242);
-  playOut(a, new Bot(), 25 * 60);
-  playOut(b, new Bot({ crates: false }), 25 * 60);
-  check(a.lifetime > b.lifetime * 20, `after 25 minutes the crate bot has won ${fmt(a.lifetime)}, the no-crate bot ${fmt(b.lifetime)}`);
-  check(!b.ended && b.distinctAll() === 0, 'without crates there is no collection');
-
-  // A bot that only pulls the lever by hand never goes broke.
-  const c = new Game(77);
-  let low = Infinity;
-  for (let i = 0; i < 600; i++) { c.pull(); c.step(c.spinTime() + 0.01); low = Math.min(low, c.coins); c.events.length = 0; }
-  check(low >= 0 && c.coins > RULES.startCoins, `600 pulls by hand: ${fmt(c.coins)} coins, never below 0`);
-  check(act(c, { type: 'spin' }) === true && act(c, null) === false, 'bot actions run on the game');
-  check(SYMBOL_BY_ID.wild === WILD && SYMBOL_BY_ID.fire === FIRE, 'WILD and FIRE are listed with the symbols');
+  // the coins per second shown is close to what the machine makes
+  const p = new Game(3);
+  playOut(p, new Bot(), 10 * 60);
+  const bot = new Bot();
+  const c0 = p.lifetime; const t0 = p.time;
+  let shown = 0; let n = 0;
+  playOut(p, { decide: (x) => { shown += x.profitPerSec(); n++; return bot.decide(x); } }, t0 + 180, { perSec: 3 });
+  const real = (p.lifetime - c0) / (p.time - t0);
+  check(shown / n > real * 0.3 && shown / n < real * 3, `coins per second: shown ${fmt(shown / n)}, measured ${fmt(real)}`);
 }
 
 console.log(failed ? `PLAYTEST FAIL: ${failed} of ${count} checks failed` : `PLAYTEST PASS (${count} checks)`);

@@ -1,479 +1,257 @@
-// The cabinet of the machine: where everything sits for a stage and a canvas size (computeLayout)
-// and the two still layers that are painted once per size or stage: everything behind the reel
-// symbols (drawBack) and the glass in front of them (drawFront). Browser only.
-import { STAGES } from './data.js';
-import {
-  INK, makeCanvas, rr, archPath, archPoints, grad, metal, metalStroke, candy, ball, star, textSprite,
-  textBox, HEAD, hexA, raysSprite, clamp,
-} from './scene_kit.js';
+// The machine itself, everything that never moves: the candy body with its control deck and prize door,
+// the play box (floor, back wall, posts, glass), the chute with its fence, the glass roof with the rails
+// and the lit marquee behind it. All of it is baked into a handful of meshes (one per material), coloured by vertex
+// colours from the machine's palette: `style(machine)` repaints them.
+//
+// Metres, as in docs/ARCHITECTURE.md: the box is x -3..3, z -2.5..2.5, the floor is y = 0.
 
-// One look per stage: it gets gaudier with every BIGGER MACHINE.
-// body: candy colours (light, main, dark). top: room above the marquee for the topper (in units).
-export const LOOKS = [
-  { body: ['#ff9c78', '#ee4a34', '#8c1524'], metal: 'copper', belly: '#5e0f1f', top: 1, sidePad: 3.4, maxCell: 26, minBody: 70, fill: 0.9,
-    bulbGap: 5.6, bulbs: ['warm'], topper: 'none', wings: 0 },
-  { body: ['#ff9ad6', '#f23aa0', '#8c1069'], metal: 'chrome', belly: '#5d0b52', top: 2.6, sidePad: 3.6, maxCell: 30, minBody: 72, fill: 0.96,
-    bulbGap: 4.8, bulbs: ['warm'], topper: 'ball', wings: 0 },
-  { body: ['#bda2ff', '#7b40f2', '#341391'], metal: 'chrome', belly: '#230c6b', top: 3.2, sidePad: 5.4, maxCell: 30, minBody: 72,
-    bulbGap: 4.4, bulbs: ['warm', 'cyan'], topper: 'balls', wings: 0, sideBulbs: true },
-  { body: ['#86e8ff', '#2090f2', '#133b9f'], metal: 'gold', belly: '#0d2a78', top: 5.2, sidePad: 5.4, maxCell: 30, minBody: 72,
-    bulbGap: 4.1, bulbs: ['warm', 'pink'], topper: 'star', wings: 3, wingLen: 19, wing: ['#ffa3dc', '#f23aa0', '#8c1069'], sideBulbs: true },
-  { body: ['#ff9fe2', '#c42ee2', '#4f1397'], metal: 'gold', belly: '#350a70', top: 6.6, sidePad: 5.4, maxCell: 30, minBody: 72,
-    bulbGap: 3.9, bulbs: ['warm', 'pink', 'cyan'], topper: 'crown', wings: 4, wingLen: 22, wing: ['#8ff0ff', '#22a2f2', '#143c9f'], sideBulbs: true, wingBulbs: true },
-  { body: ['#ff62b8', '#8b4dff', '#22c2ff'], diag: true, metal: 'gold', belly: '#2a0a66', top: 7.6, sidePad: 5.4, maxCell: 30, minBody: 72,
-    bulbGap: 3.7, bulbs: ['warm', 'pink', 'cyan', 'lime'], topper: 'bigcrown', wings: 5, wingLen: 25, wing: ['#fff3a6', '#ffbf1f', '#d06a00'], sideBulbs: true, wingBulbs: true, baseBulbs: true, halo: true },
-];
+import { THREE } from './plush.js';
+import { BOX } from './data.js';
+import { FENCE } from './physics.js';
+import { Merger, palette, paint } from './scene_kit.js';
+import { Signs, SIGN_UV } from './scene_signs.js';
+import { buildRoom } from './scene_room.js';
 
-const FOOT = { none: 0, ball: 4.6, balls: 13.5, star: 6, crown: 21, bigcrown: 27 }; // width of each topper's foot (units)
+export const RAIL_Y = BOX.top + 0.9; // the rails and the carriage
+export const CEIL = 4.95; // top of the glass walls
+export const ROOF_Y = 5.3; // the glass roof
+const W = BOX.w / 2; const DP = BOX.d / 2;
+const C = BOX.chute;
+const DARK = '#1d1238';
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
-export const BULB_COLORS = {
-  warm: ['#ffc928', '#fffbe0'], pink: ['#ff4fb4', '#ffe6f6'], cyan: ['#35dcff', '#eafcff'], lime: ['#8dff4a', '#f4ffe2'],
-  red: ['#ff3a1c', '#ffe2a8'], white: ['#ffffff', '#ffffff'],
-};
-
-// The machine is designed on a 160 x 100 sheet (1 unit = `u` pixels) and then scaled and centred
-// so that everything on it, from wing tip to lever knob, fills the canvas it gets.
-export function computeLayout(W, H, si) {
-  const look = LOOKS[si];
-  const d = design(si, 1, 0, 0);
-  // what the machine covers on the sheet, with room for the flames of a MELTDOWN at its sides
-  let x0 = d.base.x - (look.wings ? 1 : 5.5);
-  let x1 = d.lever.hx + d.lever.r * 1.25 + 2.4;
-  for (const t of d.wingTips) {
-    const tx = t.ax + t.side * Math.cos(t.a) * t.len;
-    x0 = Math.min(x0, tx - 2); x1 = Math.max(x1, tx + 2);
-  }
-  const y0 = d.marquee.y - look.top - 0.6;
-  const y1 = d.floorY + 1.4;
-  const u = (look.fill || 1) * Math.min(W / (x1 - x0 + 2), H / (y1 - y0 + 1));
-  const L = design(si, u, (W - (x0 + x1) * u) / 2, (H - (y0 + y1) * u) / 2);
-  L.W = W; L.H = H;
-  return L;
-}
-
-function design(si, u, ox, oy) {
-  const st = STAGES[si];
-  const look = LOOKS[si];
-  const W = 160 * u; const H = 100 * u;
-  const { cols, rows } = st;
-  const peek = rows === 1 ? 0.3 : 0; // the one-row machine shows a slice of the symbols above and below
-  const margin = u; const mH = 18 * u; const fT = 2.4 * u; const plateH = 10 * u; const baseH = 4.2 * u;
-  const gap = 0.7 * u; const neck = 2 * u;
-  const top = look.top * u;
-  const sidePad = look.sidePad * u;
-  const maxWinH = H - 2 * margin - top - mH - neck - 2 * fT - plateH - baseH;
-  const maxWinW = 130 * u - 2 * fT - 2 * sidePad;
-  const cell = Math.min((maxWinW - gap * (cols - 1)) / cols, maxWinH / (rows + 2 * peek), look.maxCell * u);
-  const winW = cols * cell + gap * (cols - 1);
-  const winH = (rows + 2 * peek) * cell;
-  const total = 2 * margin + top + mH + neck + 2 * fT + winH + plateH + baseH;
-  const y0 = oy + Math.max(0, (H - total) / 2);
-  const cx = ox + W / 2 - 4.5 * u;
-  const bodyW = Math.max(winW + 2 * fT + 2 * sidePad, look.minBody * u);
-  const mW = clamp(bodyW * 0.82, 60 * u, 100 * u);
-  const marquee = { x: cx - mW / 2, y: y0 + margin + top, w: mW, h: mH, r: 4 * u, arch: 2.2 * u, band: 2.9 * u };
-  const frame = { x: cx - winW / 2 - fT, y: marquee.y + mH + neck, w: winW + 2 * fT, h: winH + 2 * fT, r: 2.8 * u, t: fT };
-  const win = { x: cx - winW / 2, y: frame.y + fT, w: winW, h: winH };
-  const body = { x: cx - bodyW / 2, y: marquee.y + mH - 3.4 * u, w: bodyW, h: 0, r: [7 * u, 7 * u, 2.4 * u, 2.4 * u] };
-  body.h = frame.y + frame.h + plateH - body.y;
-  const pw = Math.min(bodyW - 10 * u, 66 * u);
-  const plate = { x: cx - pw / 2, y: frame.y + frame.h + 1.7 * u, w: pw, h: 6.6 * u };
-  const base = { x: body.x - 2.6 * u, y: body.y + body.h - 0.8 * u, w: bodyW + 5.2 * u, h: baseH + 0.8 * u };
-  const lever = {
-    hx: body.x + bodyW + 4.4 * u, hy: frame.y + frame.h * 0.66, len: clamp(frame.h * 0.55, 16 * u, 24 * u), r: 3.7 * u,
-  };
-  const L = {
-    W, H, u, si, cols, rows, peek, cell, gap, cx, look, marquee, frame, win, body, plate, base, lever,
-    floorY: base.y + base.h, bulbs: [], wingTips: [],
-    // where the inner panel of the marquee is (for the JACKPOT number)
-    panel: { x: marquee.x + marquee.band, y: marquee.y + marquee.band, w: mW - 2 * marquee.band, h: mH - 2 * marquee.band },
-    reelX: (c) => win.x + c * (cell + gap),
-    rowY: (r) => win.y + (peek + r) * cell,
-  };
-  // ---- bulbs: g 0 marquee, 1 body sides, 2 wing tips, 3 base
-  const br = 1.12 * u;
-  const m = marquee;
-  const d = m.band / 2;
-  for (const [x, y] of archPoints(m.x + d, m.y + d, m.w - 2 * d, m.h - 2 * d, m.r - d * 0.6, m.arch * (m.w - 2 * d) / m.w, look.bulbGap * u)) {
-    if (y < m.y + m.band && Math.abs(x - cx) < FOOT[look.topper] * u / 2) continue; // the topper sits there
-    L.bulbs.push({ x, y, r: br, g: 0 });
-  }
-  if (look.sideBulbs) {
-    const n = Math.max(3, Math.round((frame.h - 4 * u) / (4.6 * u)));
-    for (const side of [-1, 1]) {
-      const bx = side < 0 ? (body.x + frame.x) / 2 + 0.25 * u : (body.x + bodyW + frame.x + frame.w) / 2 - 0.25 * u;
-      for (let i = 0; i < n; i++) L.bulbs.push({ x: bx, y: frame.y + 2.4 * u + (frame.h - 4.8 * u) * (i / (n - 1)), r: br, g: 1 });
-    }
-  }
-  if (look.wings) {
-    for (const side of [-1, 1]) {
-      // a fan of blades behind each shoulder, from straight up to straight out
-      const ax = side < 0 ? body.x + 6.5 * u : body.x + bodyW - 6.5 * u;
-      const ay = body.y + 11 * u;
-      for (let k = 0; k < look.wings; k++) {
-        const a = (-82 + (k * 80) / Math.max(1, look.wings - 1)) * Math.PI / 180;
-        const len = look.wingLen * u * (1 - 0.06 * k);
-        L.wingTips.push({ side, ax, ay, a, len, k });
-        if (look.wingBulbs) L.bulbs.push({ x: ax + side * Math.cos(a) * (len - 2.9 * u), y: ay + Math.sin(a) * (len - 2.9 * u), r: br, g: 2 });
-      }
-    }
-  }
-  if (look.baseBulbs) {
-    const n = Math.round(base.w / (5 * u));
-    for (let i = 0; i < n; i++) {
-      const x = base.x + 3 * u + (base.w - 6 * u) * (i / (n - 1));
-      if (Math.abs(x - cx) < 15 * u) continue; // the coin tray is there
-      L.bulbs.push({ x, y: base.y + base.h * 0.55, r: br, g: 3 });
-    }
-  }
-  return L;
-}
-
-const setup = (L, dpr) => {
-  const canvas = makeCanvas(L.W * dpr, L.H * dpr);
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-  return { canvas, ctx };
-};
-
-// Everything behind the reel symbols.
-export function drawBack(L, dpr) {
-  const { canvas, ctx } = setup(L, dpr);
-  const { u, look, body, frame, win, marquee: m, plate, base, lever, cx } = L;
-  const ink = Math.max(1.2, 0.42 * u);
-  const kind = look.metal;
-
-  // floor shadow
-  ctx.save();
-  ctx.translate(cx, L.floorY - 0.2 * u);
-  ctx.scale(1, 0.06);
-  const sh = ctx.createRadialGradient(0, 0, 0, 0, 0, base.w * 0.62);
-  sh.addColorStop(0, 'rgba(8,0,24,0.6)');
-  sh.addColorStop(0.7, 'rgba(8,0,24,0.3)');
-  sh.addColorStop(1, 'rgba(8,0,24,0)');
-  ctx.fillStyle = sh;
-  ctx.beginPath();
-  ctx.arc(0, 0, base.w * 0.62, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  if (look.halo) {
-    const r = 62 * u;
-    const rays = raysSprite(Math.round(r * 2 * dpr), '#ffd23a', 18);
-    ctx.globalAlpha = 0.5;
-    ctx.drawImage(rays, cx - r, m.y + m.h * 0.6 - r, r * 2, r * 2);
-    ctx.globalAlpha = 1;
-  }
-
-  // wings: a fan of candy blades behind each shoulder
-  for (let i = L.wingTips.length - 1; i >= 0; i--) {
-    const { side, ax, ay, a, len } = L.wingTips[i];
-    ctx.save();
-    ctx.translate(ax, ay);
-    ctx.scale(side, 1);
-    ctx.rotate(a);
-    const wd = Math.min(5.6 * u, len * 0.27);
-    const blade = () => {
-      ctx.beginPath();
-      ctx.moveTo(0, -wd * 0.55);
-      ctx.bezierCurveTo(len * 0.45, -wd * 1.05, len * 0.9, -wd * 0.75, len, 0);
-      ctx.bezierCurveTo(len * 0.9, wd * 0.75, len * 0.45, wd * 1.05, 0, wd * 0.55);
-      ctx.closePath();
+export class Cabinet {
+  constructor(mats) {
+    this.group = new THREE.Group();
+    this.signs = new Signs();
+    const m = {
+      shell: new Merger(), chrome: new Merger(), glow: new Merger(), lit: new Merger(), light: new Merger(),
+      sign: new Merger(), bulbA: new Merger(), bulbB: new Merger(), room: new Merger(),
     };
-    blade();
-    ctx.fillStyle = grad(ctx, 0, -wd, 0, wd, look.wing, [0, 0.45, 1]);
-    ctx.fill();
-    ctx.save();
-    ctx.clip();
-    ctx.fillStyle = 'rgba(255,255,255,0.4)';
-    ctx.beginPath();
-    ctx.ellipse(len * 0.55, -wd * 0.52, len * 0.36, wd * 0.2, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    blade();
-    metalStroke(ctx, 0.9 * u, -wd, wd, kind, ink * 0.8);
-    if (!look.wingBulbs) ball(ctx, len - 2.9 * u, 0, 1.3 * u, ['#fffbe0', '#ffd23a', '#c47800'], ink * 0.7);
-    ctx.restore();
+    this.base(m); this.deck(m); this.door(m); this.chute(m); this.box(m);
+    this.roof(m);
+    for (const mg of Object.values(m)) mg.lid = true; // from here on: the lid (the top view leaves it out)
+    this.marquee(m);
+    for (const mg of Object.values(m)) mg.lid = false;
+    buildRoom(m.room, m.light);
+
+    this.mats = {
+      glow: mats.glow.clone(), sign: new THREE.MeshBasicMaterial({ map: this.signs.texture, toneMapped: false }),
+      bulbA: mats.glow.clone(), bulbB: mats.glow.clone(), light: mats.light.clone(),
+    };
+    this.baked = {};
+    const mesh = (name, material, o = {}) => {
+      const b = m[name].bake(o);
+      this.baked[name] = b;
+      const me = new THREE.Mesh(b.geo, material);
+      me.matrixAutoUpdate = false;
+      me.frustumCulled = false;
+      this.group.add(me);
+      return me;
+    };
+    this.meshes = {
+      room: mesh('room', mats.glow),
+      lit: mesh('lit', mats.lit),
+      shell: mesh('shell', mats.gloss),
+      chrome: mesh('chrome', mats.chrome),
+      glow: mesh('glow', this.mats.glow),
+      sign: mesh('sign', this.mats.sign, { uv: true }),
+      bulbA: mesh('bulbA', this.mats.bulbA),
+      bulbB: mesh('bulbB', this.mats.bulbB),
+      light: mesh('light', this.mats.light, { alpha: true }),
+    };
+    this.meshes.lit.receiveShadow = true;
+    this.meshes.light.renderOrder = 5; // the glass and the glows go over everything inside the box
+    this.top = false;
+    this.colors = null;
   }
 
-  // the lever's bracket on the right side
-  rr(ctx, body.x + body.w - 2 * u, lever.hy - 5.2 * u, 9.6 * u, 10.4 * u, 2.2 * u);
-  ctx.fillStyle = metal(ctx, 0, lever.hy - 5.2 * u, 0, lever.hy + 5.2 * u, kind);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  rr(ctx, lever.hx - 1.05 * u, lever.hy - 3.6 * u, 2.1 * u, 7.2 * u, 1.05 * u);
-  ctx.fillStyle = INK;
-  ctx.fill();
+  // ---------------------------------------------------------------- the parts
+  // The body under the floor: hollow where the chute is, so prizes can be seen falling in.
+  base({ shell, chrome, glow, light }) {
+    shell.rbox([0, -1.6, 0], [6.9, 3.2, 5.9], 0.3, 'body', { k: 3, skip: (nx, ny) => ny > 0.99 });
+    // the rim between the body's edge and the floor of the box
+    const up = { rot: [-90, 0, 0] };
+    shell.quad([0, 0, DP + 0.075], [6.3, 0.15], 'body', up); shell.quad([0, 0, -DP - 0.075], [6.3, 0.15], 'body', up);
+    shell.quad([W + 0.075, 0, 0], [0.15, 5], 'body', up); shell.quad([-W - 0.075, 0, 0], [0.15, 5], 'body', up);
+    shell.rbox([0, -3.3, 0], [7.25, 0.5, 6.25], 0.14, DARK);
+    // belts around the body: bands without a top or a bottom (a lid there would close the chute)
+    const band = { skip: (nx, ny) => Math.abs(ny) > 0.99 };
+    shell.rbox([0, -2.45, 0], [6.97, 0.55, 5.97], 0.12, 'trim', band);
+    chrome.rbox([0, -0.5, 0], [6.99, 0.16, 5.99], 0.07, '#ffffff', band);
+    glow.rbox([0, -2.98, 0], [7.0, 0.09, 6.0], 0.04, 'neonSoft', band);
+    light.halo([0, -2.98, 3.02], [7.4, 0.7], 'neon', 0.4);
+    light.pool([0, -3.53, 1.2], [19, 13], 'neon', 0.3, { rot: [-90, 0, 0] });
+  }
 
-  // base plinth with the coin tray
-  rr(ctx, base.x, base.y, base.w, base.h, [1.2 * u, 1.2 * u, 2 * u, 2 * u]);
-  ctx.fillStyle = metal(ctx, 0, base.y, 0, base.y + base.h, kind);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  rr(ctx, cx - 13 * u, base.y + base.h * 0.36, 26 * u, base.h * 0.46, base.h * 0.23);
-  ctx.fillStyle = grad(ctx, 0, base.y + base.h * 0.36, 0, base.y + base.h * 0.82, ['#0c0320', '#3a1c63']);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink * 0.8; ctx.stroke();
+  // The control deck: a joystick, the big DROP button, a coin slot with a coin in it.
+  deck({ shell, chrome, glow, light }) {
+    const all = [shell, chrome, glow, light];
+    const place = (fn) => all.reduceRight((inner, mg) => () => mg.group([1.15, -0.6, 3.5], [10, 0, 0], 1, inner), fn)();
+    place(() => {
+      shell.rbox([0, 0, 0], [4.5, 0.85, 1.4], 0.24, 'bodyDark', { k: 3 });
+      shell.rbox([0, 0.43, 0], [4.1, 0.07, 1.02], 0.03, DARK);
+      // joystick
+      chrome.cyl([-1.35, 0.5, 0], 0.3, 0.08, '#ffffff', { seg: 20 });
+      shell.ball([-1.35, 0.52, 0], [0.2, 0.13, 0.2], '#15102a');
+      chrome.cyl([-1.39, 0.82, 0], 0.05, 0.62, '#ffffff', { rot: [0, 0, 7], seg: 10 });
+      shell.ball([-1.43, 1.16, 0], 0.18, '#ff3b5c', { seg: 16 });
+      // DROP
+      chrome.cyl([0.2, 0.5, 0], 0.47, 0.1, '#ffffff', { seg: 28 });
+      shell.cyl([0.2, 0.58, 0], 0.39, 0.14, 'trim', { seg: 28 });
+      shell.ball([0.2, 0.64, 0], [0.385, 0.13, 0.385], 'trim', { seg: 20 });
+      glow.torus([0.2, 0.47, 0], 0.5, 0.025, 'neonSoft', { rot: [90, 0, 0], seg: 28 });
+      // two small buttons and the coin slot
+      for (const [x, col] of [[1.1, 'neon'], [1.5, '#ff3b5c']]) { chrome.cyl([x, 0.49, 0.12], 0.14, 0.06, '#ffffff'); shell.ball([x, 0.52, 0.12], [0.11, 0.07, 0.11], col); }
+      chrome.rbox([1.75, 0.48, -0.02], [0.24, 0.07, 0.72], 0.03, '#ffffff');
+      shell.box([1.75, 0.52, -0.02], [0.06, 0.02, 0.42], '#0b0718');
+      chrome.cyl([1.75, 0.63, -0.02], 0.17, 0.035, '#ffd23e', { rot: [0, 0, 90], seg: 20 });
+      // a line of light along the front edge
+      glow.cyl([0, 0.02, 0.715], 0.035, 4.1, 'neonSoft', { rot: [0, 0, 90], seg: 6 });
+      light.halo([0, 0.02, 0.73], [4.5, 0.45], 'neon', 0.45);
+    });
+  }
 
-  // body
-  const bodyPath = () => rr(ctx, body.x, body.y, body.w, body.h, body.r);
-  candy(ctx, bodyPath, body, look.body, { diag: look.diag, ink: 0, gloss: 9 * u, glossInset: 3 * u });
-  bodyPath();
-  metalStroke(ctx, 1.25 * u, body.y, body.y + body.h, kind, ink * 0.75);
+  // The prize door under the chute.
+  door({ shell, chrome, glow, sign, light }) {
+    const x = (C.x0 + C.x1) / 2 - 0.02;
+    chrome.rbox([x, -1.05, 2.96], [1.95, 1.55, 0.16], 0.09, '#ffffff');
+    shell.box([x, -1.05, 3.02], [1.68, 1.28, 0.06], '#120a26');
+    glow.quad([x, -1.25, 3.055], [1.66, 0.86], 'neon', { rows: 2, shade: (wx, wy) => 0.06 + 0.7 * clamp01((-0.85 - wy) / 0.85) ** 1.4 });
+    sign.quad([x, -0.62, 3.06], [1.36, 0.34], '#ffffff', { uv: SIGN_UV.prize });
+    chrome.cyl([x, -1.62, 3.1], 0.045, 1.1, '#ffffff', { rot: [0, 0, 90], seg: 8 });
+    light.halo([x, -1.05, 3.08], [2.6, 2.2], 'neon', 0.14);
+  }
 
-  // belly: a dark glass inset under the window, with the name plate
-  const by = frame.y + frame.h + 0.9 * u;
-  const bh = body.y + body.h - by - 1.6 * u;
-  rr(ctx, body.x + 3 * u, by, body.w - 6 * u, bh, 2.2 * u);
-  ctx.fillStyle = hexA(look.belly, 0.62);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = Math.max(1, 0.22 * u); ctx.stroke();
-  drawPlate(ctx, L, kind, ink);
+  // The hole in the front left corner, lit from below, and its fence.
+  chute({ shell, chrome, glow, sign, lit, light }) {
+    const cx = (C.x0 + C.x1) / 2; const cz = (C.z0 + C.z1) / 2; const w = C.x1 - C.x0; const d = C.z1 - C.z0; const deep = 1.7;
+    const shade = (x, y) => 0.1 + 0.9 * clamp01(-y / deep) ** 1.15; // dark at the rim, glowing from below
+    glow.quad([cx, -deep / 2, C.z0], [w, deep], 'neon', { rows: 3, shade });
+    glow.quad([cx, -deep / 2, C.z1], [w, deep], 'neon', { rows: 3, shade, rot: [0, 180, 0] });
+    glow.quad([C.x0, -deep / 2, cz], [d, deep], 'neon', { rows: 3, shade, rot: [0, 90, 0] });
+    glow.quad([C.x1, -deep / 2, cz], [d, deep], 'neon', { rows: 3, shade, rot: [0, -90, 0] });
+    glow.quad([cx, -deep, cz], [w, d], 'neon', { rot: [-90, 0, 0], shade: () => 0.55 });
+    light.pool([cx, -deep + 0.02, cz], [w * 1.25, d * 1.25], 'neonSoft', 0.9, { rot: [-90, 0, 0] }); // the lamp at the bottom
+    light.pool([cx, 0.03, cz], [w * 1.5, d * 1.5], 'neon', 0.3, { rot: [-90, 0, 0] });
+    for (const f of FENCE) {
+      const x0 = f[0]; const x1 = f[1]; const z0 = f[4]; const z1 = f[5];
+      shell.rbox([(x0 + x1) / 2, C.wall / 2, (z0 + z1) / 2], [x1 - x0, C.wall, z1 - z0], 0.045, 'trim');
+    }
+    const fx = C.x1 + C.thick / 2; const fz = C.z0 - C.thick / 2;
+    chrome.cyl([(C.x0 + fx) / 2, C.wall, fz], 0.075, fx - C.x0, '#ffffff', { rot: [0, 0, 90], seg: 10 });
+    chrome.cyl([fx, C.wall, (fz + C.z1) / 2], 0.075, C.z1 - fz, '#ffffff', { rot: [90, 0, 0], seg: 10 });
+    chrome.cyl([fx, C.wall / 2 + 0.04, fz], 0.1, C.wall + 0.08, '#ffffff', { seg: 12 });
+    chrome.ball([fx, C.wall + 0.12, fz], 0.14, '#ffffff');
+    sign.quad([cx - 0.02, 0.5, C.z0 + 0.006], [1.56, 0.74], '#ffffff', { uv: SIGN_UV.win });
+    // chevrons on the floor pointing at the chute, from the back and from the right
+    const chevron = (x, z, turn) => lit.group([x, 0.012, z], [0, turn, 0], 1, () => {
+      for (const s of [-1, 1]) lit.box([s * 0.13, 0, 0], [0.4, 0.02, 0.1], 'trimDark', { rot: [0, s * 38, 0] });
+    });
+    for (let i = 0; i < 3; i++) { chevron(cx, C.z0 - 0.45 - i * 0.36, 180); chevron(fx + 0.4 + i * 0.36, cz, -90); }
+  }
 
-  // side rivets on the small machines, so the cheeks are not bare
-  if (!look.sideBulbs) {
-    for (const side of [-1, 1]) {
-      const bx = side < 0 ? (body.x + frame.x) / 2 + 0.2 * u : (body.x + body.w + frame.x + frame.w) / 2 - 0.2 * u;
-      if (Math.abs(bx - (side < 0 ? body.x : body.x + body.w)) < 1.6 * u) continue;
-      for (let i = 0; i < 3; i++) {
-        ball(ctx, bx, frame.y + frame.h * (0.2 + 0.3 * i), 0.62 * u, kind === 'copper' ? ['#fff1e0', '#e2853f', '#7c3511'] : ['#ffffff', '#b8c3df', '#56617f'], ink * 0.55);
+  // The play box: a tiled floor, a striped back wall with a neon star, four posts and the glass.
+  box({ shell, chrome, glow, lit, light }) {
+    const fx = C.x1 + C.thick; const fz = C.z0 - C.thick;
+    const xs = [-3, -2.5, -2, -1.5, fx, -0.5, 0, 0.5, 1, 1.5, 2, 2.5, 3];
+    const zs = [-2.5, -2, -1.5, -1, -0.5, 0, 0.5, fz, 1, 1.5, 2, 2.5];
+    for (let i = 0; i + 1 < xs.length; i++) {
+      for (let k = 0; k + 1 < zs.length; k++) {
+        if (xs[i + 1] <= fx + 1e-6 && zs[k] >= fz - 1e-6) continue; // the chute and its fence
+        lit.quad([(xs[i] + xs[i + 1]) / 2, 0, (zs[k] + zs[k + 1]) / 2], [xs[i + 1] - xs[i], zs[k + 1] - zs[k]], (i + k) % 2 ? 'floor' : 'floorAlt', { rot: [-90, 0, 0] });
       }
     }
+    for (let i = 0; i < 12; i++) lit.quad([-W + 0.25 + i * 0.5, CEIL / 2, -DP], [0.5, CEIL], i % 2 ? 'back1' : 'back2');
+    // a neon ring and a star on the back wall
+    const sx = 0.9; const sy = 3.05; const z = -DP + 0.09;
+    glow.torus([sx, sy, z], 1.25, 0.055, 'neonSoft', { seg: 36 });
+    light.pool([sx, sy, z + 0.02], [4.6, 4.6], 'neon', 0.3);
+    const pts = [];
+    for (let i = 0; i <= 10; i++) { const a = Math.PI / 2 + i * Math.PI / 5; const r = i % 2 ? 0.4 : 0.95; pts.push([sx + Math.cos(a) * r, sy + Math.sin(a) * r]); }
+    for (let i = 0; i < 10; i++) {
+      const [ax, ay] = pts[i]; const [bx, by] = pts[i + 1];
+      glow.cyl([(ax + bx) / 2, (ay + by) / 2, z], 0.05, Math.hypot(bx - ax, by - ay) + 0.05, 'trim', { rot: [0, 0, Math.atan2(by - ay, bx - ax) * 180 / Math.PI - 90], seg: 6 });
+    }
+    for (const px of [-1, 1]) {
+      for (const pz of [-1, 1]) {
+        shell.rbox([px * 3.2, 2.5, pz * 2.7], [0.44, 5, 0.44], 0.14, 'body');
+        chrome.rbox([px * 3.2, 0.13, pz * 2.7], [0.55, 0.22, 0.55], 0.08, '#ffffff');
+        chrome.rbox([px * 3.2, 4.82, pz * 2.7], [0.55, 0.2, 0.55], 0.08, '#ffffff');
+      }
+      // a neon tube up the front of each front post
+      glow.cyl([px * 3.2, 2.47, 2.93], 0.04, 4.2, 'neonSoft', { seg: 6 });
+      light.halo([px * 3.2, 2.47, 2.95], [4.5, 0.5], 'neon', 0.42, { rot: [0, 0, 90] });
+    }
+    // glass: a breath of haze and two streaks of sheen on the front pane, never enough to hide a prize
+    light.quad([0, CEIL / 2, DP], [BOX.w, CEIL], '#9fd0ff', { alpha: 0.022 });
+    light.quad([-W, CEIL / 2, 0], [BOX.d, CEIL], '#9fd0ff', { alpha: 0.03, rot: [0, 90, 0] });
+    light.quad([W, CEIL / 2, 0], [BOX.d, CEIL], '#9fd0ff', { alpha: 0.03, rot: [0, 90, 0] });
+    light.halo([1.55, 3.0, DP + 0.01], [3.6, 0.55], '#ffffff', 0.075, { rot: [0, 0, 62] });
+    light.halo([2.2, 2.75, DP + 0.01], [3.0, 0.16], '#ffffff', 0.085, { rot: [0, 0, 62] });
   }
 
-  // window frame: two metal bevels around a dark recess
-  rr(ctx, frame.x, frame.y, frame.w, frame.h, frame.r);
-  ctx.fillStyle = metal(ctx, 0, frame.y, 0, frame.y + frame.h, kind);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  const b1 = frame.t * 0.46;
-  rr(ctx, frame.x + b1, frame.y + b1, frame.w - 2 * b1, frame.h - 2 * b1, frame.r - b1);
-  ctx.fillStyle = metal(ctx, 0, frame.y + frame.h, 0, frame.y, kind);
-  ctx.fill();
-  ctx.strokeStyle = hexA('#1d0b3b', 0.55); ctx.lineWidth = Math.max(1, 0.18 * u); ctx.stroke();
-  const e = 0.5 * u;
-  rr(ctx, win.x - e, win.y - e, win.w + 2 * e, win.h + 2 * e, 1.1 * u);
-  ctx.fillStyle = INK;
-  ctx.fill();
-  // reels: pearl strips
-  for (let c = 0; c < L.cols; c++) {
-    const x = L.reelX(c);
-    const g = ctx.createLinearGradient(x, 0, x + L.cell, 0);
-    g.addColorStop(0, '#e6dcfa');
-    g.addColorStop(0.12, '#fbf8ff');
-    g.addColorStop(0.5, '#ffffff');
-    g.addColorStop(0.88, '#fbf8ff');
-    g.addColorStop(1, '#e6dcfa');
-    rr(ctx, x, win.y, L.cell, win.h, 0.5 * u);
-    ctx.fillStyle = g;
-    ctx.fill();
-    // faint row guides
-    ctx.fillStyle = 'rgba(120,90,190,0.13)';
-    for (let r = L.peek ? 0 : 1; r < L.rows + (L.peek ? 1 : 0); r++) ctx.fillRect(x + L.cell * 0.08, L.rowY(r) - 0.5, L.cell * 0.84, 1);
+  // The top: a glass roof in a frame, so the claw and its gantry are in view from above as well. Two fat side
+  // beams carry the rails, a slim chrome bar closes the front (anything fatter would hide the claw behind it).
+  roof({ shell, chrome, glow, light }) {
+    for (const s of [-1, 1]) {
+      shell.rbox([s * 3.2, ROOF_Y - 0.18, -0.05], [0.56, 0.38, 5.95], 0.13, 'body', { k: 3 });
+      glow.cyl([s * 3.2, ROOF_Y + 0.03, 0.1], 0.04, 5.2, 'neonSoft', { rot: [90, 0, 0], seg: 6 });
+      light.halo([s * 3.2, ROOF_Y + 0.05, 0.1], [5.4, 0.5], 'neon', 0.4, { rot: [-90, 90, 0] });
+      chrome.cyl([s * 2.85, RAIL_Y, 0], 0.07, BOX.d, '#ffffff', { rot: [90, 0, 0], seg: 10 });
+      for (const z of [-2.2, 0, 2.2]) chrome.rbox([s * 2.9, RAIL_Y + 0.2, z], [0.2, 0.46, 0.16], 0.05, '#ffffff');
+      chrome.ball([s * 3.2, ROOF_Y - 0.18, 2.95], 0.2, '#ffffff', { seg: 14 });
+    }
+    chrome.cyl([0, ROOF_Y - 0.18, 2.72], 0.06, 5.9, '#ffffff', { rot: [0, 0, 90], seg: 8 });
+    // a streak of sheen on the glass roof
+    light.halo([-0.8, ROOF_Y, 0.3], [4.4, 0.5], '#ffffff', 0.05, { rot: [-90, 0, 58] });
   }
 
-  drawMarquee(ctx, L, kind, ink, dpr);
-  drawTopper(ctx, L, ink);
-
-  // unlit bulbs
-  for (const b of L.bulbs) {
-    ctx.beginPath();
-    ctx.arc(b.x, b.y, b.r * 1.22, 0, Math.PI * 2);
-    ctx.fillStyle = INK;
-    ctx.fill();
-    ball(ctx, b.x, b.y, b.r, ['#fff2cc', '#c79a4c', '#6e4a22'], 0);
+  // The marquee: a fat sign across the back of the roof with the machine's name and a border of bulbs.
+  marquee({ shell, chrome, glow, sign, light, bulbA, bulbB }) {
+    const y = 5.84; const z = -2.56;
+    shell.rbox([0, y - 0.05, -2.98], [7.0, 1.75, 0.84], 0.3, 'bodyDark', { k: 3 });
+    shell.rbox([0, y, z], [6.56, 1.42, 0.16], 0.08, 'trim');
+    sign.quad([0, y, z + 0.085], [6.08, 1.04], '#ffffff', { uv: SIGN_UV.marquee });
+    light.pool([0, y, z + 0.1], [9.6, 3.4], 'neon', 0.16);
+    const spots = []; const w = 3.13;
+    for (let i = 0; i < 15; i++) spots.push([-w + i * (2 * w / 14), y + 0.61]);
+    spots.push([w, y + 0.2], [w, y - 0.2]);
+    for (let i = 14; i >= 0; i--) spots.push([-w + i * (2 * w / 14), y - 0.61]);
+    spots.push([-w, y - 0.2], [-w, y + 0.2]);
+    spots.forEach(([bx, by], i) => (i % 2 ? bulbA : bulbB).ball([bx, by, z + 0.09], 0.075, '#fff6d8', { seg: 8 }));
+    for (const s of [-1, 1]) chrome.ball([s * 3.2, y + 0.84, -2.98], 0.17, '#ffffff');
+    glow.cyl([0, y + 0.86, -2.9], 0.04, 5.6, 'neonSoft', { rot: [0, 0, 90], seg: 6 });
   }
-  return canvas;
-}
 
-function drawPlate(ctx, L, kind, ink) {
-  const { u, plate: p } = L;
-  rr(ctx, p.x, p.y, p.w, p.h, p.h / 2);
-  ctx.fillStyle = metal(ctx, 0, p.y, 0, p.y + p.h, kind);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  const i = 0.8 * u;
-  rr(ctx, p.x + i, p.y + i, p.w - 2 * i, p.h - 2 * i, (p.h - 2 * i) / 2);
-  ctx.fillStyle = grad(ctx, 0, p.y, 0, p.y + p.h, ['#1a0838', '#3a1670']);
-  ctx.fill();
-  ctx.strokeStyle = hexA('#1d0b3b', 0.8); ctx.lineWidth = Math.max(1, 0.2 * u); ctx.stroke();
-  // the stage name
-  const name = STAGES[L.si].name;
-  let size = 4.3 * u;
-  ctx.font = `${size}px ${HEAD}`;
-  const maxW = p.w - 2 * i - 4.5 * u;
-  const w0 = ctx.measureText(name).width;
-  if (w0 > maxW) size *= maxW / w0;
-  ctx.font = `${size}px ${HEAD}`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'alphabetic';
-  const box = textBox(ctx, name);
-  const ty = p.y + p.h / 2 + box.base + 0.1 * u;
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#0d0322';
-  ctx.lineWidth = size * 0.16;
-  ctx.strokeText(name, L.cx, ty + size * 0.05);
-  ctx.fillStyle = grad(ctx, 0, ty - box.h, 0, ty, ['#fffde4', '#ffe75e', '#ffb81c', '#ff9a0a'], [0, 0.45, 0.55, 1]);
-  ctx.fillText(name, L.cx, ty);
-}
-
-function drawMarquee(ctx, L, kind, ink, dpr) {
-  const { u, marquee: m, panel, cx } = L;
-  archPath(ctx, m.x, m.y, m.w, m.h, m.r, m.arch);
-  ctx.fillStyle = metal(ctx, 0, m.y - m.arch, 0, m.y + m.h, kind);
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.lineJoin = 'round'; ctx.stroke();
-  const i1 = 0.45 * u;
-  archPath(ctx, m.x + i1, m.y + i1, m.w - 2 * i1, m.h - 2 * i1, m.r - i1, m.arch * 0.98);
-  ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = Math.max(1, 0.2 * u); ctx.stroke();
-  // the dark panel
-  const b = m.band;
-  const pa = m.arch * (m.w - 2 * b) / m.w;
-  const panelPath = () => archPath(ctx, m.x + b, m.y + b, m.w - 2 * b, m.h - 2 * b, Math.max(u, m.r - b * 0.8), pa);
-  panelPath();
-  ctx.fillStyle = grad(ctx, 0, m.y + b, 0, m.y + m.h - b, ['#3b0f6e', '#1b0640', '#100328'], [0, 0.5, 1]);
-  ctx.fill();
-  ctx.save();
-  ctx.clip();
-  const glow = ctx.createRadialGradient(cx, panel.y + panel.h * 0.68, 0, cx, panel.y + panel.h * 0.68, panel.w * 0.5);
-  glow.addColorStop(0, 'rgba(255,190,60,0.32)');
-  glow.addColorStop(1, 'rgba(255,190,60,0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(panel.x, panel.y - pa, panel.w, panel.h + pa);
-  ctx.fillStyle = 'rgba(255,255,255,0.05)';
-  const step = 1.15 * u;
-  for (let y = panel.y - pa + step / 2; y < panel.y + panel.h; y += step) {
-    for (let x = panel.x + step / 2; x < panel.x + panel.w; x += step) ctx.fillRect(x - 0.18 * u, y - 0.18 * u, 0.36 * u, 0.36 * u);
+  // ---------------------------------------------------------------- looks that change
+  // Repaints everything for a machine. `hue` turns all its colours (the mythic rainbow).
+  style(machine, hue = 0) {
+    const pal = palette(machine.colors, hue);
+    for (const name of Object.keys(this.baked)) paint(this.baked[name], pal);
+    if (!hue && this.name !== machine.name) { this.signs.paint(machine.name, pal); this.name = machine.name; }
+    this.machine = machine;
+    this.pal = pal;
+    return pal;
   }
-  ctx.restore();
-  panelPath();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  // the label
-  const label = textSprite('JACKPOT', 3.3 * u, L.si >= 3 ? 'pink' : 'ice', dpr);
-  const ly = panel.y + 2.45 * u;
-  ctx.drawImage(label.canvas, cx - label.w / 2, ly - label.h / 2 + 0.2 * u, label.w, label.h);
-  for (const side of [-1, 1]) {
-    star(ctx, cx + side * (label.w / 2 + 2 * u), ly + 0.1 * u, 1.3 * u, 0.58 * u);
-    ctx.fillStyle = '#ffd23a';
-    ctx.fill();
-    ctx.strokeStyle = INK; ctx.lineWidth = Math.max(1, 0.25 * u); ctx.stroke();
-  }
-}
 
-function crown(ctx, x, y, w, h, ink, gems) {
-  // y is the bottom of the band
-  const band = h * 0.26;
-  const pts = [[-0.5, 0.12], [-0.27, 0.5], [0, 0], [0.27, 0.5], [0.5, 0.12]]; // tips and valleys (x: -0.5..0.5, y: 0 top)
-  const top = y - h;
-  ctx.beginPath();
-  ctx.moveTo(x - w * 0.44, y - band);
-  ctx.lineTo(x + pts[0][0] * w, top + pts[0][1] * h);
-  ctx.lineTo(x + pts[1][0] * w, top + pts[1][1] * h);
-  ctx.lineTo(x + pts[2][0] * w, top + pts[2][1] * h);
-  ctx.lineTo(x + pts[3][0] * w, top + pts[3][1] * h);
-  ctx.lineTo(x + pts[4][0] * w, top + pts[4][1] * h);
-  ctx.lineTo(x + w * 0.44, y - band);
-  ctx.closePath();
-  ctx.fillStyle = grad(ctx, 0, top, 0, y, ['#fff6b0', '#ffd23a', '#f09a00']);
-  ctx.lineJoin = 'round';
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-  rr(ctx, x - w * 0.46, y - band, w * 0.92, band, band * 0.3);
-  ctx.fillStyle = metal(ctx, 0, y - band, 0, y, 'gold');
-  ctx.fill();
-  ctx.stroke();
-  const gr = h * 0.105;
-  for (const i of [0, 2, 4]) ball(ctx, x + pts[i][0] * w, top + pts[i][1] * h, gr * (i === 2 ? 1.25 : 1), ['#fffbe0', '#ffd23a', '#c47800'], ink * 0.7);
-  const cols = [['#ffd0dc', '#ff2f5e', '#8f0026'], ['#d6f8ff', '#22c2ff', '#0d4ea8'], ['#e4ffd0', '#4be04a', '#0d7a2a']];
-  for (let i = 0; i < gems; i++) {
-    const gx = x + (gems === 1 ? 0 : (i / (gems - 1) - 0.5) * w * 0.62);
-    ball(ctx, gx, y - band / 2, band * 0.3, cols[(i + (gems === 1 ? 0 : 1)) % 3], ink * 0.55);
-  }
-}
-
-function drawTopper(ctx, L, ink) {
-  const { u, marquee: m, cx, look } = L;
-  const y = m.y + 0.7 * u; // sits on the peak of the arch
-  switch (look.topper) {
-    case 'ball':
-      ball(ctx, cx, y - 1.1 * u, 2 * u, ['#ffe0f2', '#ff4fb4', '#8c1069'], ink * 0.8);
-      break;
-    case 'balls':
-      ball(ctx, cx - 4.4 * u, y - 0.2 * u, 1.5 * u, ['#fff8c8', '#ffd23a', '#c47800'], ink * 0.8);
-      ball(ctx, cx + 4.4 * u, y - 0.2 * u, 1.5 * u, ['#fff8c8', '#ffd23a', '#c47800'], ink * 0.8);
-      ball(ctx, cx, y - 1.4 * u, 2.4 * u, ['#e0fbff', '#35dcff', '#0d5ea8'], ink * 0.8);
-      break;
-    case 'star':
-      star(ctx, cx, y - 2.4 * u, 4.6 * u, 2.1 * u);
-      ctx.fillStyle = grad(ctx, 0, y - 7 * u, 0, y + 1.6 * u, ['#fffbdc', '#ffd93a', '#f09a00']);
-      ctx.lineJoin = 'round';
-      ctx.fill();
-      ctx.strokeStyle = INK; ctx.lineWidth = ink; ctx.stroke();
-      star(ctx, cx, y - 2.4 * u, 2.5 * u, 1.15 * u);
-      ctx.fillStyle = 'rgba(255,255,255,0.55)';
-      ctx.fill();
-      break;
-    case 'crown':
-      crown(ctx, cx, y + 0.5 * u, 19 * u, 6.8 * u, ink, 3);
-      break;
-    case 'bigcrown':
-      crown(ctx, cx, y + 0.5 * u, 25 * u, 8 * u, ink, 5);
-      break;
-    default:
-  }
-}
-
-// The glass in front of the symbols: the reels curve away at the top and bottom, a glare, the inner edge.
-export function drawFront(L, dpr) {
-  const { canvas, ctx } = setup(L, dpr);
-  const { u, win, frame } = L;
-  ctx.save();
-  rr(ctx, win.x, win.y, win.w, win.h, 0.6 * u);
-  ctx.clip();
-  const depth = L.peek ? L.peek * L.cell * 1.25 : Math.min(L.cell * 0.34, win.h * 0.16);
-  const strong = L.peek ? 0.78 : 0.5;
-  const shade = (y0, y1) => {
-    const g = ctx.createLinearGradient(0, y0, 0, y1);
-    g.addColorStop(0, `rgba(38,14,92,${strong})`);
-    g.addColorStop(0.55, `rgba(38,14,92,${strong * 0.28})`);
-    g.addColorStop(1, 'rgba(38,14,92,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(win.x, Math.min(y0, y1), win.w, Math.abs(y1 - y0));
-  };
-  shade(win.y, win.y + depth);
-  shade(win.y + win.h, win.y + win.h - depth);
-  // glare: two slanted bands
-  ctx.fillStyle = 'rgba(255,255,255,0.13)';
-  const slant = win.h * 0.5;
-  const band = (x0, w) => {
-    ctx.beginPath();
-    ctx.moveTo(x0 + slant, win.y);
-    ctx.lineTo(x0 + slant + w, win.y);
-    ctx.lineTo(x0 + w, win.y + win.h);
-    ctx.lineTo(x0, win.y + win.h);
-    ctx.closePath();
-    ctx.fill();
-  };
-  band(win.x + win.w * 0.04, win.w * 0.1);
-  band(win.x + win.w * 0.17, win.w * 0.035);
-  ctx.restore();
-  rr(ctx, win.x, win.y, win.w, win.h, 0.6 * u);
-  ctx.strokeStyle = hexA('#1d0b3b', 0.9);
-  ctx.lineWidth = Math.max(1, 0.3 * u);
-  ctx.stroke();
-  if (L.peek) { // the pay row markers
-    const y = win.y + win.h / 2;
-    for (const side of [-1, 1]) {
-      const x = side < 0 ? frame.x + frame.t * 0.25 : frame.x + frame.w - frame.t * 0.25;
-      ctx.beginPath();
-      ctx.moveTo(x, y - 1.7 * u);
-      ctx.lineTo(x + side * -2.3 * u, y);
-      ctx.lineTo(x, y + 1.7 * u);
-      ctx.closePath();
-      ctx.fillStyle = '#ffd23a';
-      ctx.fill();
-      ctx.strokeStyle = INK; ctx.lineWidth = Math.max(1, 0.35 * u); ctx.lineJoin = 'round'; ctx.stroke();
+  // The top view leaves out the lid (the marquee; it is baked last into every mesh): more room for the box.
+  setTop(on) {
+    if (on === this.top) return;
+    this.top = on;
+    for (const name of Object.keys(this.baked)) {
+      const b = this.baked[name];
+      b.geo.setDrawRange(0, on ? b.low : b.all);
+      this.meshes[name].visible = !on || b.low > 0;
     }
   }
-  return canvas;
+
+  // How bright the neon and the marquee are (1 = normal), and the two halves of the bulbs (for a chase).
+  lights(neon, a, b, sign = 1) {
+    this.mats.glow.color.setScalar(neon);
+    this.mats.light.color.setScalar(neon);
+    this.mats.bulbA.color.setScalar(a);
+    this.mats.bulbB.color.setScalar(b);
+    this.mats.sign.color.setScalar(sign);
+  }
 }

@@ -1,8 +1,13 @@
 // Loot Lever: every sound effect, as a function (kit, time, options) that books its voices on a Kit.
 // The same functions play live and render offline (tools/audio_check.mjs measures each one).
-// The soundscape: a bright, juicy slot machine. Mechanical clunks, FM bells, coin showers, brass fanfares,
-// silly flourishes. Everything is in C (major pentatonic for the small stuff), so it sits on the music.
+// The soundscape: a loud, glossy, slightly silly arcade around a real claw machine. Solenoid clunks, a servo,
+// squeaky plush, hollow knocks down the chute, FM bells, coin showers, brass fanfares that grow with the
+// rarity of the prize. Everything is in C (major pentatonic for the small stuff), so it sits on the music.
+// The motors' hum and whirr are not here: they never stop, and live in audio_motor.js.
 import { hz } from './audio_engine.js';
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const num = (v, d) => (Number.isFinite(v) ? v : d); // an option that is missing or broken gets its default
 
 const PENTA = [0, 2, 4, 7, 9];
 // The i-th note of C major pentatonic, counted from `base` (a MIDI C).
@@ -113,268 +118,395 @@ function whistle(k, t, f1, f2, dur, o = {}) {
   k.tone(t, f1, { type: 'triangle', f2, glide: dur, vib: 0.012, vibRate: 7, a: 0.02, hold: dur * 0.75, d: dur * 0.25 + 0.05, g: o.g ?? 0.14, rev: 0.3, pan: o.pan });
 }
 
-// ---------------------------------------------------------------- the lever and the reels
+// ---------------------------------------------------------------- the machine's own noises
 
-// When each reel stops, in seconds from the pull: left to right, the last at `dur`, the others up to 0.14 s
-// apart before it. This is the timing of Scene.onSpinStart (scene.js): keep the two the same.
-export function reelStops(dur, cols) {
-  const gap = cols > 1 ? Math.min(0.14, (dur * 0.45) / (cols - 1)) : 0;
-  return Array.from({ length: cols }, (_, i) => dur - (cols - 1 - i) * gap);
+function thunk(k, t, o = {}) {
+  const g = o.g ?? 1;
+  const f = o.f ?? 200;
+  k.tone(t, f, { f2: f * 0.45, glide: 0.07, a: 0.001, d: 0.13, g: 0.28 * g, rev: 0.06, pan: o.pan });
+  k.tone(t, f * 2.1, { type: 'triangle', a: 0.001, d: 0.06, g: 0.42 * g, rev: 0.06, pan: o.pan });
+  k.noise(t, { f: 520, q: 2.5, a: 0.001, d: 0.07, g: 1.1 * g, rev: 0.06, pan: o.pan });
+  k.noise(t, { f: 1900, q: 1.5, a: 0.001, d: 0.03, g: 0.3 * g, rev: 0.06, pan: o.pan });
 }
-function stopTick(k, t, i, cols, hot, g, tink = true) {
-  const last = i === cols - 1;
-  const pan = cols > 1 ? -0.4 + (0.8 * i) / (cols - 1) : 0;
-  k.tone(t, 175, { f2: 88, glide: 0.05, a: 0.001, d: 0.07, g: 0.26 * g, rev: 0.03, pan });
-  k.tone(t, 520, { type: 'triangle', f2: 300, glide: 0.03, a: 0.001, d: 0.04, g: 0.2 * g, rev: 0.03, pan });
-  k.noise(t, { f: 1800 + i * 130, q: 1.6, a: 0.001, d: 0.03, g: 0.45 * g, rev: 0.03, pan });
-  if (!tink) return;
-  // a small tuned tink that climbs reel by reel
-  k.fm(t, hz(penta(i + (hot ? 2 : 0), 72)), { ratio: 3.5, idx: 1.1, d: last ? 0.24 : 0.13, g: 0.15 * g, rev: 0.12, pan });
+// A soft plush thump: a low body, a knock small speakers can play, and a puff of muffled noise.
+function thump(k, t, o = {}) {
+  const g = o.g ?? 1;
+  const f = o.f ?? 110;
+  k.tone(t, f * 1.9, { f2: f * 0.6, glide: 0.06, a: 0.002, d: 0.14, g: 0.5 * g, rev: 0.04, pan: o.pan });
+  k.tone(t, f * 3.3, { type: 'triangle', f2: f * 1.7, glide: 0.04, a: 0.002, d: 0.07, g: 0.34 * g, rev: 0.04, pan: o.pan });
+  k.noise(t, { type: 'lowpass', f: 1200, f2: 380, glide: 0.08, a: 0.002, d: 0.09, g: 0.55 * g, rev: 0.04, pan: o.pan });
 }
-// o: dur, cols, free (a meltdown spin: hotter), mode ('full' slow machine: clunk, whirr and every reel stop;
-// 'mid': clunk, a breath of whirr, lighter stops; 'fast': one soft tick), lever (false: the lever
-// sound was just played by ui('lever')), n (spin counter).
-function spin(k, t, o = {}) {
-  const dur = o.dur ?? 1.1;
-  const cols = o.cols ?? 3;
-  const hot = !!o.free;
-  const rnd = k.g.rnd;
-  if (o.mode === 'fast') {
-    const f = (hot ? 2700 : 1750) * (1 + (rnd() - 0.5) * 0.1);
-    k.noise(t, { f, q: 2.2, a: 0.001, d: 0.028, g: 0.32, rev: 0 });
-    k.tone(t, hot ? 700 : 450, { type: 'triangle', f2: hot ? 540 : 330, glide: 0.03, a: 0.001, d: 0.045, g: 0.24, rev: 0 });
-    return;
+// A plush squeaker: a reedy chirp that jumps up and sags back. o: f (the top of the chirp, Hz), d (seconds),
+// sag (the share of f it falls back to), wobble (vibrato, as a ratio of f: a squeak under strain).
+function squeak(k, t, o = {}) {
+  const f = o.f ?? 1300;
+  const d = o.d ?? 0.15;
+  const g = o.g ?? 1;
+  const sag = o.sag ?? 0.72;
+  const env = { a: 0.004, hold: d * 0.55, d: d * 0.45, rev: o.rev ?? 0.14, pan: o.pan, vib: o.wobble, vibRate: o.wobbleRate ?? 17 };
+  const path = [[d * 0.22, f], [d, f * sag]];
+  k.tone(t, f * 0.62, { ...env, path, type: 'triangle', g: 0.26 * g });
+  k.tone(t, f * 0.62, { ...env, path, type: 'sawtooth', lp: f * 3.2, q: 1.5, g: 0.09 * g }); // the reed's rasp
+  k.tone(t, f * 1.25, { ...env, path: path.map(([at, v]) => [at, v * 2.01]), g: 0.11 * g });
+  k.noise(t, { f: f * 2.4, q: 3, a: 0.004, d: d * 0.5, g: 0.08 * g, rev: 0.05, pan: o.pan }); // the air through the reed
+}
+// A small geared servo: a buzzy note that slides from f1 to f2, chopped by its gear teeth.
+function servo(k, t, dur, o = {}) {
+  const g = o.g ?? 1;
+  const f1 = o.f1 ?? 300;
+  const f2 = o.f2 ?? 560;
+  const hold = Math.max(0.01, dur - 0.03);
+  k.tone(t, f1, { type: 'square', f2, glide: dur, lp: 2600, q: 2, a: 0.003, hold, d: 0.03, g: 0.12 * g, trem: 0.7, tremRate: o.teeth ?? 64, tremType: 'square', rev: 0.05, pan: o.pan });
+  k.noise(t, { f: f1 * 5, f2: f2 * 5, glide: dur, q: 4, a: 0.003, hold, d: 0.03, g: 0.16 * g, rev: 0.05, pan: o.pan });
+}
+// The prize bumps down the chute (front left): hollow plastic knocks, each lower and softer.
+function chute(k, t, n = 2, g = 1) {
+  for (let i = 0; i < n; i++) {
+    const at = i * 0.06 * (1 + i * 0.15);
+    const f = 250 - i * 45;
+    const lv = g * (1 - i * 0.22);
+    k.tone(t + at, f, { f2: f * 0.55, glide: 0.05, a: 0.001, d: 0.075, g: 0.3 * lv, rev: 0.12, pan: -0.25 });
+    k.tone(t + at, f * 2.4, { type: 'triangle', a: 0.001, d: 0.035, g: 0.2 * lv, rev: 0.12, pan: -0.25 });
+    k.noise(t + at, { f: 900 - i * 120, q: 2, a: 0.001, d: 0.04, g: 0.4 * lv, rev: 0.1, pan: -0.25 });
   }
-  const full = o.mode !== 'mid';
-  if (o.lever !== false) clunk(k, t, { g: full ? 1 : 0.9 }); else tick(k, t, { g: 0.7, f: 1500 });
-  if (full) {
-    // the reels: a ratchety whirr that slows down, and a soft electric warble over it
-    k.noise(t + 0.015, { f: hot ? 1500 : 1050, f2: hot ? 2100 : 1400, glide: dur, q: 0.8, a: 0.05, hold: Math.max(0.05, dur - 0.24), d: 0.16, g: 0.17, am: 0.85, amRate: 31, amRate2: 16, rev: 0.04 });
-    const notes = hot ? ['E5', 'G5', 'C6', 'G5'] : ['C5', 'E5', 'G5', 'E5'];
-    const steps = [];
-    for (let at = 0.04, i = 0; at < dur - 0.1; at += 0.066, i++) steps.push({ at, f: hz(notes[i % 4]), d: 0.06, g: 1 - (0.5 * at) / dur });
-    k.seq(t, steps, { type: 'triangle', g: 0.055, rev: 0.1 });
+}
+function pop(k, t, f, g = 1, pan = 0) {
+  k.tone(t, f, { f2: f * 2, glide: 0.035, a: 0.001, d: 0.075, g: 0.42 * g, rev: 0.08, pan });
+  k.noise(t, { f: f * 4, q: 1.5, a: 0.001, d: 0.018, g: 0.3 * g, rev: 0.05, pan });
+}
+
+// ---------------------------------------------------------------- the claw
+
+// The brake lets go: a solenoid clunk, the latch rings, and the winch spins up (audio_motor.js carries on from there).
+function drop(k, t) {
+  clunk(k, t, { g: 0.9, f: 140, click: 2600 });
+  k.fm(t, 620, { ratio: 1.41, idx: 2.5, d: 0.08, g: 0.22, rev: 0.1 });
+  k.tone(t + 0.02, 520, { type: 'sawtooth', f2: 250, glide: 0.2, lp: 1800, q: 2, a: 0.01, hold: 0.1, d: 0.12, g: 0.16, trem: 0.5, tremRate: 46, rev: 0.05 });
+}
+// The claw thumps onto the pile: plush gives, the prongs rattle, and the servo starts to close them.
+// o.dur: how long the claw takes to close (seconds).
+function land(k, t, o = {}) {
+  const dur = clamp(num(o.dur, 0.35), 0.08, 0.4);
+  thump(k, t, { g: 1, f: 118 });
+  for (let i = 0; i < 3; i++) {
+    const at = 0.03 + i * 0.034;
+    k.fm(t + at, 2100 - i * 260, { ratio: 1.41, idx: 2, d: 0.035, g: 0.1 - i * 0.025, rev: 0.1, pan: (i - 1) * 0.3 });
+  }
+  servo(k, t + 0.03, dur - 0.03, { f1: 260, f2: 420, g: 0.65, teeth: 52 });
+}
+// The clamp: a last zip of the servo, the prongs bite, and the plush SQUEAKS.
+// o.c: 0..1 how well centred (firmer, brighter, and a perfect one rings). o.hold < 1: it will not last: the squeak
+// sags and wobbles, and the prongs creak.
+function grab(k, t, o = {}) {
+  const c = clamp(num(o.c, 0.6), 0, 1);
+  const hold = num(o.hold, 1);
+  const weak = hold < 1;
+  tick(k, t, { g: 0.6, f: 2000 + 800 * c });
+  servo(k, t, 0.07, { f1: 420, f2: 620 + 260 * c, g: 0.9 });
+  const at = 0.065;
+  clunk(k, t + at, { g: 0.45 + 0.45 * c, f: 150 + 60 * c, click: 2200 + 1200 * c });
+  if (!weak) {
+    squeak(k, t + at, { f: 1150 + 520 * c, d: 0.15, g: 0.85 + 0.3 * c });
+    if (c > 0.8) k.fm(t + at + 0.03, hz('E6'), { ratio: 3.5, idx: 1.3, d: 0.3, g: 0.11, rev: 0.3 });
   } else {
-    k.noise(t + 0.01, { f: hot ? 1600 : 1150, q: 0.8, a: 0.03, hold: Math.max(0.03, dur - 0.16), d: 0.1, g: 0.1, am: 0.85, amRate: 34, rev: 0.03 });
+    const bad = clamp(1 - hold, 0.2, 0.8);
+    squeak(k, t + at, { f: 1000 - 150 * bad, d: 0.3 + 0.15 * bad, g: 0.95, sag: 0.62 - 0.2 * bad, wobble: 0.03 + 0.04 * bad, wobbleRate: 13 });
+    k.tone(t + at + 0.05, 190, { type: 'sawtooth', path: [[0.12, 160], [0.3, 118]], lp: 950, q: 4, a: 0.02, hold: 0.22, d: 0.1, g: 0.11, vib: 0.05, vibRate: 23, rev: 0.1 });
   }
-  // every reel knocks into place; on a quicker machine only the last one rings
-  const stops = reelStops(dur, cols);
-  for (let i = 0; i < cols; i++) stopTick(k, t + stops[i], i, cols, hot, full || i === cols - 1 ? 1 : 0.7, full || i === cols - 1);
-  if (hot) k.noise(t, { type: 'highpass', f: 5000, a: 0.004, d: 0.12, g: 0.1, rev: 0.1 }); // a lick of flame
+}
+// It closed on nothing: the prongs clack together, empty, and a small sad blip.
+function miss(k, t) {
+  for (const [at, f] of [[0, 1500], [0.04, 1130]]) {
+    k.fm(t + at, f, { ratio: 1.41, idx: 3, idxEnd: 0.1, d: 0.09, g: 0.26, rev: 0.2, pan: at ? 0.2 : -0.2 });
+    tick(k, t + at, { g: 0.8, f: 3000 });
+  }
+  k.seq(t, [{ at: 0.15, f: hz('E5'), d: 0.1 }, { at: 0.26, f: hz('B4'), d: 0.22 }], { type: 'triangle', shape: 'hold', glide: 0.05, g: 0.24, rev: 0.12 });
+  k.tone(t + 0.26, hz('B3'), { type: 'square', lp: 900, a: 0.01, hold: 0.1, d: 0.1, g: 0.06, rev: 0.05 });
+}
+// The prize slides out: a squeak of protest, a slide whistle all the way down, and a soft thud. Comic.
+function slip(k, t) {
+  squeak(k, t, { f: 1500, d: 0.09, g: 0.8, sag: 0.5 });
+  whistle(k, t + 0.02, 1500, 300, 0.42, { g: 0.22 });
+  thump(k, t + 0.47, { g: 0.75, f: 100 });
+  k.tone(t + 0.47, 300, { type: 'triangle', path: [[0.05, 420], [0.12, 260]], a: 0.003, hold: 0.06, d: 0.1, g: 0.08, rev: 0.1 }); // a little bounce
+}
+// The claw springs open over the chute: a click, the spring, and the prize whooshes down.
+function release(k, t) {
+  tick(k, t, { g: 1, f: 2800 });
+  clunk(k, t, { g: 0.5, f: 190 });
+  k.tone(t, 500, { type: 'triangle', path: [[0.04, 680], [0.09, 520], [0.14, 600]], a: 0.002, hold: 0.08, d: 0.1, g: 0.1, rev: 0.1 });
+  k.noise(t + 0.03, { f: 3400, f2: 480, glide: 0.4, q: 1.2, a: 0.05, hold: 0.1, d: 0.28, g: 0.42, rev: 0.2, pan: -0.25 });
+  k.tone(t + 0.05, 900, { type: 'triangle', f2: 260, glide: 0.36, a: 0.03, hold: 0.2, d: 0.14, g: 0.07, rev: 0.2, pan: -0.25 });
+}
+// A prize lands hard. o.speed: about 3.5 (a soft bump) to 14 (it fell from the hatch); o.pan.
+function thud(k, t, o = {}) {
+  const x = clamp((num(o.speed, 6) - 3.5) / 10.5, 0, 1);
+  thump(k, t, { g: 0.5 + 0.5 * x, f: 140 - 45 * x, pan: o.pan });
+  if (x > 0.55) squeak(k, t + 0.012, { f: 1500 - 300 * x, d: 0.07, g: 0.4 * x, pan: o.pan }); // squeezed a squeak out of it
+}
+// The motors' edges (the hum itself is audio_motor.js): the relay clicks in, the brake clunks, and the claw
+// knocks home against the carriage when the cable is all the way in.
+function motorStart(k, t) {
+  tick(k, t, { g: 0.6, f: 1700 });
+  k.tone(t, 150, { f2: 100, glide: 0.04, a: 0.001, d: 0.06, g: 0.2, rev: 0.03 });
+}
+function motorStop(k, t) {
+  k.tone(t, 170, { f2: 80, glide: 0.05, a: 0.001, d: 0.08, g: 0.24, rev: 0.04 });
+  k.tone(t, 420, { type: 'triangle', f2: 240, glide: 0.03, a: 0.001, d: 0.04, g: 0.14, rev: 0.04 });
+  k.noise(t, { f: 1300, q: 1.5, a: 0.001, d: 0.03, g: 0.3, rev: 0.03 });
+}
+function winchTop(k, t) {
+  clunk(k, t, { g: 0.5, f: 200, click: 3000 });
+  k.fm(t, 900, { ratio: 1.41, idx: 2, d: 0.05, g: 0.08, rev: 0.1 });
 }
 
-// ---------------------------------------------------------------- wins
+// ---------------------------------------------------------------- a prize is won
 
-// o: size (0..1), fast (one note only), tones (MIDI notes of the chord the music is on), n (win counter).
-const FAST_TUNE = [0, 2, 1, 3, 2, 4, 3, 1]; // at speed the wins play this little figure over the chord, note by note
-function win(k, t, o = {}) {
-  const size = o.size ?? 0.3;
-  const tones = o.tones || [72, 76, 79, 81, 84];
-  if (o.fast) {
-    const note = tones[FAST_TUNE[(o.n || 0) % FAST_TUNE.length] % tones.length] + (size > 0.6 ? 12 : 0);
-    k.fm(t, hz(note), { ratio: 2, idx: 1.3, d: 0.2 + size * 0.1, g: 0.17 + 0.08 * size, rev: 0.16 });
-    k.fm(t + 0.012, hz(COIN_NOTES[(o.n || 0) % COIN_NOTES.length]), { ratio: 2.76, idx: 1.2, d: 0.07, g: 0.07, rev: 0.1 });
-    return;
-  }
-  const count = 2 + Math.round(size * 3);
-  const from = (o.n || 0) % 2;
-  const steps = [];
-  for (let i = 0; i < count; i++) {
-    const j = from + i;
-    steps.push({ at: i * 0.075, f: hz(tones[j % tones.length] + 12 * Math.floor(j / tones.length)), d: i === count - 1 ? 0.42 : 0.2, g: 0.75 + (0.25 * i) / count });
-  }
-  bells(k, t, steps, { ratio: 2, idx: 1.5, g: 0.26, rev: 0.25 });
-  bells(k, t, steps.map((s) => ({ ...s, f: s.f * 2, g: 0.5 })), { ratio: 3.5, idx: 1, g: 0.08, rev: 0.3 });
-  coins(k, t, 0.22 + size * 0.4, { at: 0.04, rate: 13, g: 0.075 });
+// Every jingle opens with the prize knocking down the chute. o.card: it is played for a reveal card instead
+// (audio.reveal): no chute, a card flips up. o.n: the win counter. o.tones: the MIDI notes of the chord the
+// music is on, so the small wins play along with it.
+const WIN_TUNE = [0, 2, 1, 3, 2, 4, 3, 1]; // commons and uncommons in a row walk this little figure over the chord
+const tonesOf = (o) => (o.tones && o.tones.length >= 5 ? o.tones : [72, 76, 79, 81, 84]);
+function flip(k, t) {
+  k.noise(t, { f: 900, f2: 5000, glide: 0.11, q: 1, a: 0.003, d: 0.13, g: 0.24, rev: 0.15 });
+  tick(k, t, { g: 0.5, f: 2600 });
 }
-// A short stab for a BIG win that comes too soon after the last fanfare.
-function bigMini(k, t) {
-  brass(k, t, mel([['E5', 1], ['G5', 3]], 0.085), { g: 0.2, r: 0.07 });
-  brass(k, t, mel([['C5', 1], ['E5', 3]], 0.085), { g: 0.13, r: 0.07 });
-  bell(k, t + 0.085, 'C6', { d: 0.35, g: 0.16 });
-  coins(k, t, 0.4, { at: 0.06, rate: 15, g: 0.085 });
-}
-function big(k, t) {
-  const b = 0.095;
-  clunk(k, t, { g: 0.7, f: 130 });
-  brass(k, t, mel([['G4'], ['C5'], ['E5'], ['G5', 5]], b), { g: 0.2 });
-  brass(k, t, mel([['E4'], ['G4'], ['C5'], ['E5', 5]], b), { g: 0.13, pan: -0.35 });
-  brass(k, t, mel([['C4'], ['E4'], ['G4'], ['C5', 5]], b), { g: 0.11, pan: 0.35 });
-  kick(k, t + 3 * b, 0.9);
-  crash(k, t + 3 * b, { g: 0.6, d: 0.8 });
-  bells(k, t + 3 * b, run(['C6', 'E6', 'G6', 'C7'], 0.07, 0.4), { g: 0.16 });
-  coins(k, t, 1.15, { at: 0.3, rate: 17, g: 0.11 });
-}
-function mega(k, t) {
-  const b = 0.1;
-  clunk(k, t, { g: 0.8, f: 120 });
-  // "da da da DAA, da da da DAAA": up to the five, then home on top
-  const top = [['G4'], ['C5'], ['E5'], ['G5', 3], [null, 1], ['A4'], ['D5'], ['F5'], ['A5', 2], ['B5', 2], ['C6', 7]];
-  const mid = [['E4'], ['G4'], ['C5'], ['E5', 3], [null, 1], ['F4'], ['A4'], ['D5'], ['F5', 2], ['G5', 2], ['G5', 7]];
-  const low = [['C4'], ['E4'], ['G4'], ['C5', 3], [null, 1], ['D4'], ['F4'], ['A4'], ['D5', 2], ['D5', 2], ['E5', 7]];
-  brass(k, t, mel(top, b), { g: 0.2 });
-  brass(k, t, mel(mid, b), { g: 0.13, pan: -0.35 });
-  brass(k, t, mel(low, b), { g: 0.11, pan: 0.35 });
-  bass(k, t, mel([['C3', 3], ['C3', 3], [null, 1], ['D3', 3], ['G3', 2], ['G2', 2], ['C3', 7]], b));
-  for (const at of [3, 10, 14]) kick(k, t + at * b, 0.9);
-  snare(k, t + 12 * b, 0.7); snare(k, t + 13 * b, 0.8);
-  crash(k, t + 14 * b, { g: 0.9, d: 1.3 });
-  bells(k, t + 14 * b, run(['C6', 'E6', 'G6', 'C7', 'E7', 'G7'], 0.06, 0.45), { g: 0.16 });
-  sparkle(k, t, 1.2, { at: 1.5, n: 9, g: 0.09 });
-  coins(k, t, 2.3, { at: 0.35, rate: 18, g: 0.11 });
-}
-function insane(k, t) {
-  const b = 0.105;
-  clunk(k, t, { g: 0.9, f: 110 });
-  kick(k, t, 1);
-  siren(k, t, 2.3, { g: 0.1, pan: -0.5 });
-  siren(k, t + 0.21, 2.1, { g: 0.08, lo: 780, hi: 1240, pan: 0.5 });
-  // the run up the scale: two octaves and a bit
-  const scale = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 83, 84, 86, 88, 91, 96];
-  bells(k, t, scale.map((m, i) => ({ at: 0.06 + i * 0.045, f: hz(m), d: 0.12 })), { ratio: 2, idx: 1.6, g: 0.2 });
-  // chords that climb step by step to the big one
-  const climb = [['C5', 2], ['D5', 2], ['E5', 2], ['F5', 2], ['G5', 2], ['A5', 2], ['B5', 2], ['C6', 12]];
-  const third = [['E4', 2], ['F4', 2], ['G4', 2], ['A4', 2], ['B4', 2], ['C5', 2], ['D5', 2], ['G5', 12]];
-  const root = [['C4', 2], ['D4', 2], ['E4', 2], ['F4', 2], ['G4', 2], ['A4', 2], ['G4', 2], ['E5', 12]];
-  const at = 0.95;
-  brass(k, t, mel(climb, b, { at }), { g: 0.2, bright: 3800 });
-  brass(k, t, mel(third, b, { at }), { g: 0.13, pan: -0.35 });
-  brass(k, t, mel(root, b, { at }), { g: 0.11, pan: 0.35 });
-  bass(k, t, mel([['C3', 4], ['F3', 4], ['G3', 4], ['G2', 2], ['C3', 12]], b, { at }));
-  for (let i = 0; i < 7; i++) (i % 2 ? snare : kick)(k, t + at + i * 2 * b, 0.8);
-  k.noise(t + at + 12 * b, { f: 2200, q: 0.7, a: 0.01, hold: 2 * b - 0.03, d: 0.03, g: 0.22, am: 1, amRate: 26, rev: 0.1 }); // drum roll into the top
-  const hitAt = at + 14 * b;
-  kick(k, t + hitAt, 1);
-  crash(k, t + hitAt, { g: 1, d: 1.8 });
-  whistle(k, t + hitAt - 0.5, 500, 2000, 0.5, { g: 0.1 });
-  bells(k, t + hitAt, run(['C7', 'G6', 'E6', 'C6', 'E6', 'G6', 'C7', 'E7', 'G7', 'C8'], 0.07, 0.5), { g: 0.15 });
-  sparkle(k, t, 1.6, { at: hitAt + 0.5, n: 12, g: 0.09 });
-  coins(k, t, 3.9, { at: 0.5, rate: 19, g: 0.11 });
-}
-// The pot pays: a hammering bell, sirens, two big chords and a long coin shower.
-function jackpot(k, t) {
-  kick(k, t, 1);
-  // the alarm bell: a hammer on a bell, 18 times a second
-  const ring = [];
-  for (let at = 0; at < 2.2; at += 0.055) ring.push({ at, f: hz('C7') * (ring.length % 2 ? 1 : 1.004), d: 0.2, g: 1 - 0.3 * (at / 2.2) });
-  bells(k, t, ring, { ratio: 3.5, idx: 1.8, g: 0.13, rev: 0.2 });
-  bells(k, t, ring.map((s) => ({ ...s, at: s.at + 0.027, f: hz('G6') })), { ratio: 2.76, idx: 1.2, g: 0.06, rev: 0.2, pan: 0.3 });
-  siren(k, t + 0.05, 2.2, { g: 0.09, lo: 660, hi: 880, per: 0.5, pan: -0.4 });
-  const b = 0.12;
-  const at = 0.5;
-  // "JACK - POT!" twice, then the top
-  brass(k, t, mel([['G5', 2], ['C6', 4], [null, 2], ['G5', 2], ['C6', 4], [null, 1], ['C6', 1], ['E6', 8]], b, { at }), { g: 0.19, bright: 3800 });
-  brass(k, t, mel([['E5', 2], ['G5', 4], [null, 2], ['E5', 2], ['G5', 4], [null, 1], ['G5', 1], ['C6', 8]], b, { at }), { g: 0.13, pan: -0.35 });
-  brass(k, t, mel([['C5', 2], ['E5', 4], [null, 2], ['C5', 2], ['E5', 4], [null, 1], ['E5', 1], ['G5', 8]], b, { at }), { g: 0.11, pan: 0.35 });
-  bass(k, t, mel([['G2', 2], ['C3', 4], [null, 2], ['G2', 2], ['C3', 4], [null, 2], ['C3', 8]], b, { at }));
-  for (const u of [2, 10, 18]) { kick(k, t + at + u * b, 0.9); crash(k, t + at + u * b, { g: u === 18 ? 1 : 0.5, d: u === 18 ? 1.6 : 0.5 }); }
-  bells(k, t + at + 18 * b, run(['C6', 'E6', 'G6', 'C7', 'E7', 'G7', 'C8'], 0.06, 0.5), { g: 0.15 });
-  coins(k, t, 3.6, { at: 0.3, rate: 20, g: 0.115 });
-}
-function jackpotMini(k, t) {
-  const ring = [];
-  for (let at = 0; at < 0.7; at += 0.055) ring.push({ at, f: hz('C7'), d: 0.2, g: 1 - 0.4 * (at / 0.7) });
-  bells(k, t, ring, { ratio: 3.5, idx: 1.8, g: 0.14, rev: 0.2 });
-  brass(k, t, mel([['G5', 1], ['C6', 4]], 0.1), { g: 0.18 });
-  brass(k, t, mel([['E5', 1], ['G5', 4]], 0.1), { g: 0.12 });
-  kick(k, t + 0.1, 0.8);
-  coins(k, t, 1.0, { at: 0.1, rate: 19, g: 0.105 });
-}
-// Loaded Die: a rattle of dice and a cheeky double ding.
-function lucky(k, t, o = {}) {
-  const rnd = k.g.rnd;
-  const g = o.fast ? 0.7 : 1;
-  for (let i = 0, at = 0; i < (o.fast ? 3 : 5); i++, at += 0.028 + rnd() * 0.03) {
-    k.noise(t + at, { f: 1300 + rnd() * 1500, q: 3, a: 0.001, d: 0.022, g: 0.5 * g, rev: 0.05, pan: (rnd() - 0.5) * 0.8 });
-    k.tone(t + at, 700 + rnd() * 500, { type: 'triangle', a: 0.001, d: 0.02, g: 0.22 * g, rev: 0 });
-  }
-  bells(k, t, [{ at: o.fast ? 0.09 : 0.19, f: hz('E6'), d: 0.12 }, { at: o.fast ? 0.17 : 0.29, f: hz('A6'), d: 0.3 }], { ratio: 2, idx: 1.4, g: 0.2 * g });
-}
-// Stone Face: the bet slides back into your pocket.
-function refund(k, t, o = {}) {
-  const g = o.fast ? 0.75 : 1;
-  k.tone(t, hz('G5'), { f2: hz('C5'), glide: 0.09, a: 0.003, d: 0.14, g: 0.24 * g, rev: 0.1 });
-  k.tone(t + 0.1, hz('E5'), { f2: hz('G5'), glide: 0.05, a: 0.003, d: 0.12, g: 0.2 * g, rev: 0.1 });
-  k.noise(t, { type: 'lowpass', f: 1400, a: 0.002, d: 0.05, g: 0.2 * g, rev: 0 });
-}
-// One FIRE on the reels: a small lick of flame.
-function fire1(k, t, o = {}) {
-  const g = o.fast ? 0.7 : 1;
-  k.noise(t, { f: 2600, f2: 5200, glide: 0.16, q: 0.8, a: 0.004, d: 0.2, g: 0.26 * g, rev: 0.15 });
-  k.tone(t, 196, { type: 'triangle', f2: 262, glide: 0.15, a: 0.004, d: 0.2, g: 0.2 * g, rev: 0.1 });
-}
-// Two: so close. A longer whoosh and a note that climbs and shivers.
-function fire2(k, t, o = {}) {
-  const g = o.fast ? 0.8 : 1;
-  const dur = o.fast ? 0.3 : 0.5;
-  tick(k, t, { g: 0.6, f: 3000 });
-  k.noise(t, { f: 900, f2: 6000, glide: dur, q: 0.8, a: 0.012, hold: dur * 0.6, d: dur * 0.4, g: 0.26 * g, rev: 0.2 });
-  k.tone(t, hz('E4'), { type: 'sawtooth', f2: hz('B4'), glide: dur, lp: 900, lp2: 2600, a: 0.01, hold: dur * 0.7, d: dur * 0.3, g: 0.17 * g, trem: 0.7, tremRate: 17, rev: 0.2 });
-  bell(k, t + dur * 0.85, 'B5', { d: 0.25, g: 0.12 * g });
-}
+const opener = (k, t, o, knocks, g) => (o.card ? flip(k, t) : chute(k, t, knocks, g));
 
-// ---------------------------------------------------------------- meltdown
-
-// The alarm goes, the room whooshes up and lands on a hot chord. o.fast: the short form.
-function melt(k, t, o = {}) {
-  const reps = o.fast ? 2 : 4;
-  const step = 0.085;
-  const horn = [];
-  for (let i = 0; i < reps * 2; i++) horn.push({ at: i * step, f: hz(i % 2 ? 'E5' : 'A5'), d: step });
-  k.seq(t, horn, { type: 'square', shape: 'hold', lp: { f: 900, peak: 2400, a: 0.01, q: 1.5 }, g: 0.25, rev: 0.15 });
-  k.seq(t, horn.map((s) => ({ ...s, f: s.f * 0.5 })), { type: 'sawtooth', shape: 'hold', lp: { f: 700, peak: 1800, a: 0.01 }, g: 0.2, rev: 0.1 });
-  const hitAt = reps * 2 * step;
-  whoosh(k, t, { f1: 300, f2: 7000, dur: hitAt, a: 0.02, g: 0.2 });
-  k.noise(t, { f: 300, f2: 7000, glide: hitAt, q: 0.9, a: hitAt * 0.9, d: 0.06, g: o.fast ? 0.15 : 0.22, rev: 0.2 });
-  // the landing: C7#9, the hot chord
-  kick(k, t + hitAt, 0.7);
-  crash(k, t + hitAt, { g: 0.8, d: o.fast ? 0.5 : 0.9 });
-  const len = o.fast ? 2.5 : 5;
-  const b = 0.1;
-  brass(k, t, mel([['C5', len]], b, { at: hitAt }), { g: 0.17, bright: 4200 });
-  brass(k, t, mel([['Bb4', len]], b, { at: hitAt }), { g: 0.12, pan: -0.35, bright: 4200 });
-  brass(k, t, mel([['E4', len]], b, { at: hitAt }), { g: 0.12, pan: 0.35 });
-  brass(k, t, mel([['Eb5', len]], b, { at: hitAt }), { g: 0.09, thin: true });
-  bass(k, t, [{ at: hitAt, f: hz('C3'), d: len * b }]);
-  if (!o.fast) bells(k, t + hitAt, run(['C5', 'Eb5', 'G5', 'Bb5', 'C6', 'Eb6', 'G6', 'C7'], 0.05, 0.2), { ratio: 2, idx: 1.6, g: 0.16 });
+// COMMON: a tiny blip.
+function wonC(k, t, o = {}) {
+  const tones = tonesOf(o);
+  const n = Math.abs(Math.round(num(o.n, 0)));
+  opener(k, t, o, 1, 0.8);
+  k.fm(t, hz(tones[WIN_TUNE[n % WIN_TUNE.length] % tones.length]), { ratio: 2, idx: 1.4, d: 0.22, g: 0.25, rev: 0.16 });
+  k.fm(t + 0.015, hz(COIN_NOTES[n % COIN_NOTES.length]), { ratio: 2.76, idx: 1.2, d: 0.07, g: 0.08, rev: 0.1 });
 }
-// 3 FIRE inside a meltdown: more spins.
-function more(k, t) {
-  const b = 0.07;
-  brass(k, t, mel([['G5', 1], ['C6', 3]], b), { g: 0.18, bright: 4200, r: 0.06 });
-  brass(k, t, mel([['E5', 1], ['G5', 3]], b), { g: 0.12, pan: -0.3, r: 0.06 });
-  brass(k, t, mel([['Bb4', 1], ['E5', 3]], b), { g: 0.11, pan: 0.3, r: 0.06 });
+// UNCOMMON: a two-note chime.
+function wonU(k, t, o = {}) {
+  const tones = tonesOf(o);
+  const i = WIN_TUNE[Math.abs(Math.round(num(o.n, 0))) % WIN_TUNE.length];
+  const a = tones[i % tones.length];
+  const b = tones[(i + 2) % tones.length] + (i + 2 >= tones.length ? 12 : 0);
+  opener(k, t, o, 2, 0.8);
+  bells(k, t, [{ at: 0, f: hz(a), d: 0.1 }, { at: 0.085, f: hz(b), d: 0.34 }], { ratio: 2, idx: 1.5, g: 0.27, rev: 0.22 });
+  bells(k, t, [{ at: 0, f: hz(a + 12), d: 0.08, g: 0.6 }, { at: 0.085, f: hz(b + 12), d: 0.25 }], { ratio: 3.5, idx: 1, g: 0.08, rev: 0.3 });
+  coins(k, t, 0.18, { at: 0.05, rate: 12, g: 0.06 });
+}
+// RARE: an arpeggio up the chord, with a shimmer.
+function wonR(k, t, o = {}) {
+  opener(k, t, o, 2, 0.8);
+  pop(k, t, hz('C5'), 0.7);
+  bells(k, t, run(['G5', 'C6', 'E6', 'G6', 'C7'], 0.055, 0.32, 0.01), { ratio: 3.5, idx: 1.4, g: 0.22, rev: 0.4 });
+  bells(k, t, run(['E6', 'G6', 'C7', 'E7', 'G7'], 0.055, 0.2, 0.038), { ratio: 2, idx: 1, g: 0.08, rev: 0.4, pan: 0.4 });
+  k.noise(t + 0.02, { type: 'highpass', f: 8000, a: 0.03, d: 0.38, g: 0.07, rev: 0.3 });
+  coins(k, t, 0.4, { at: 0.12, rate: 13, g: 0.07 });
+}
+// EPIC: a brass "ta-ta-DAA", a dreamy run of bells (the major seventh), sparkle and coins.
+function wonE(k, t, o = {}) {
+  const b = 0.09;
+  opener(k, t, o, 2, 0.7);
+  kick(k, t, 0.6);
+  brass(k, t, mel([['E5'], ['G5'], ['C6', 5]], b), { g: 0.2, r: 0.14 });
+  brass(k, t, mel([['C5'], ['E5'], ['G5', 5]], b), { g: 0.13, pan: -0.35, r: 0.14 });
+  brass(k, t, mel([['G4'], ['C5'], ['E5', 5]], b), { g: 0.11, pan: 0.35, r: 0.14 });
+  bass(k, t, mel([['C3', 2], ['C3', 5]], b));
+  kick(k, t + 2 * b, 0.8);
+  crash(k, t + 2 * b, { g: 0.55, d: 0.7 });
+  bells(k, t + 2 * b, run(['C6', 'E6', 'G6', 'B6', 'C7', 'E7'], 0.06, 0.4), { g: 0.17, rev: 0.4 });
+  sparkle(k, t, 0.6, { at: 0.5, n: 7, g: 0.09 });
+  coins(k, t, 0.7, { at: 0.2, rate: 15, g: 0.085 });
+}
+// LEGENDARY: the proper triumphant fanfare. Three pick-ups, up the chord, and a long golden top.
+function wonL(k, t, o = {}) {
+  const b = 0.085;
+  opener(k, t, o, 2, 0.7);
   kick(k, t, 0.7);
-  bells(k, t, run(['G5', 'C6', 'E6'], 0.055, 0.22, 0.06), { ratio: 2, idx: 1.5, g: 0.18 });
-  k.noise(t, { f: 1500, f2: 6000, glide: 0.25, q: 0.9, a: 0.01, d: 0.26, g: 0.14, rev: 0.2 });
+  crash(k, t, { g: 0.5, d: 0.5 });
+  bell(k, t, 'C6', { d: 0.35, g: 0.15 });
+  brass(k, t, mel([['G4'], ['G4'], ['G4'], ['C5', 2], ['E5', 2], ['G5', 2], ['C6', 8]], b), { g: 0.2, r: 0.25 });
+  brass(k, t, mel([['E4'], ['E4'], ['E4'], ['G4', 2], ['C5', 2], ['E5', 2], ['G5', 8]], b), { g: 0.13, pan: -0.35, r: 0.25 });
+  brass(k, t, mel([['C4'], ['C4'], ['C4'], ['E4', 2], ['G4', 2], ['C5', 2], ['E5', 8]], b), { g: 0.11, pan: 0.35, r: 0.25 });
+  bass(k, t, mel([['C3', 3], ['C3', 2], ['E3', 2], ['G3', 2], ['C3', 8]], b), { r: 0.25 });
+  for (const at of [3, 5, 7]) snare(k, t + at * b, 0.45);
+  const top = 9 * b;
+  kick(k, t + top, 0.8);
+  crash(k, t + top, { g: 0.9, d: 1.1 });
+  bells(k, t + top, run(['C6', 'D6', 'E6', 'G6', 'A6', 'C7', 'D7', 'E7', 'G7'], 0.055, 0.5), { g: 0.16, rev: 0.4 });
+  sparkle(k, t, 0.7, { at: top + 0.25, n: 9, g: 0.1 });
+  coins(k, t, 0.85, { at: top + 0.03, rate: 16, g: 0.09 });
 }
-// The machine cools down: steam, then the tally clicks up to a ding.
-function meltEnd(k, t, o = {}) {
-  const hiss = o.fast ? 0.45 : 0.9;
-  k.noise(t, { type: 'highpass', f: 7000, f2: 1800, glide: hiss, a: 0.006, d: hiss, g: 0.24, rev: 0.15 });
-  k.tone(t, 330, { type: 'triangle', f2: 110, glide: hiss * 0.8, a: 0.005, d: hiss * 0.8, g: 0.2, rev: 0.1 });
-  const n = o.fast ? 4 : 8;
-  const steps = [];
-  for (let i = 0; i < n; i++) steps.push({ at: 0.12 + i * 0.055, f: hz(penta(i, 72)), d: 0.05 });
-  k.seq(t, steps, { type: 'triangle', g: 0.16, rev: 0.1 });
-  const at = 0.12 + n * 0.055 + 0.03;
-  bell(k, t + at, 'C7', { d: 0.5, g: 0.2 });
-  bell(k, t + at, 'E7', { d: 0.4, g: 0.12, ratio: 2.76 });
-  coins(k, t, 0.3, { at: at + 0.02, rate: 14, g: 0.08 });
+// MYTHIC, the 1 in 2,000: the biggest sound in the game. An impact and a run up, the fanfare, a key change
+// (of course), sirens, fireworks, a coin shower all the way, a huge last chord, a ding and a boing.
+function wonM(k, t, o = {}) {
+  const rnd = k.g.rnd;
+  const b = 0.1;
+  // 0.0: impact, and everything rushes up
+  opener(k, t, o, 3, 0.7);
+  kick(k, t, 0.8);
+  crash(k, t, { g: 1, d: 0.9 });
+  brass(k, t, mel([['C5', 2.5]], b), { g: 0.15, bright: 4200 });
+  brass(k, t, mel([['G4', 2.5]], b), { g: 0.1, pan: -0.4 });
+  brass(k, t, mel([['E4', 2.5]], b), { g: 0.1, pan: 0.4 });
+  const scale = [72, 74, 76, 77, 79, 81, 83, 84, 86, 88, 89, 91, 93, 95, 96, 100, 103, 108];
+  bells(k, t, scale.map((m, i) => ({ at: 0.06 + i * 0.029, f: hz(m), d: 0.1 })), { ratio: 2, idx: 1.6, g: 0.17 });
+  whistle(k, t + 0.06, 380, 1900, 0.5, { g: 0.11 });
+  k.noise(t, { f: 300, f2: 8000, glide: 0.6, q: 1, a: 0.54, d: 0.06, g: 0.2, rev: 0.25 });
+  // 0.6: "ta ta ta DAA", in C; the pick-up again a tone higher, and the last chord lands in D
+  const A = 0.6;
+  const END = A + 10 * b;
+  brass(k, t, mel([['G5'], ['C6'], ['E6'], ['G6', 3], [null, 1], ['A5'], ['D6'], ['F#6'], ['A6', 10]], b, { at: A }), { g: 0.2, bright: 4200, r: 0.35 });
+  brass(k, t, mel([['E5'], ['G5'], ['C6'], ['E6', 3], [null, 1], ['F#5'], ['A5'], ['D6'], ['F#6', 10]], b, { at: A }), { g: 0.13, pan: -0.4, bright: 3600, r: 0.35 });
+  brass(k, t, mel([['C5'], ['E5'], ['G5'], ['C6', 3], [null, 1], ['D5'], ['F#5'], ['A5'], ['D6', 10]], b, { at: A }), { g: 0.11, pan: 0.4, bright: 3600, r: 0.35 });
+  bass(k, t, mel([['C3', 3], ['C3', 3], [null, 1], ['A2', 3], ['D3', 10]], b, { at: A }), { r: 0.35 });
+  bells(k, t, mel([['G6'], ['C7'], ['E7'], ['G7', 3], [null, 1], ['A6'], ['D7'], ['F#7'], ['A7', 6]], b, { at: A }), { ratio: 3.5, idx: 1.2, g: 0.085, rev: 0.35 });
+  kick(k, t + A, 0.8);
+  kick(k, t + A + 3 * b, 0.9);
+  crash(k, t + A + 3 * b, { g: 0.6, d: 0.5 });
+  k.noise(t + A + 7 * b, { f: 2200, q: 0.7, a: 0.01, hold: 3 * b - 0.04, d: 0.03, g: 0.22, am: 1, amRate: 27, rev: 0.1 }); // the drum roll into the key change
+  whistle(k, t + END - 0.32, 600, 2300, 0.32, { g: 0.1 });
+  // 1.6: the last chord, as wide as it goes
+  const hold = 10 * b;
+  kick(k, t + END, 0.8);
+  crash(k, t + END, { g: 1, d: 1.7 });
+  siren(k, t + END, 1.0, { g: 0.07, lo: 740, hi: 1110, per: 0.34, pan: -0.6 });
+  siren(k, t + END + 0.17, 0.85, { g: 0.055, lo: 932, hi: 1397, per: 0.34, pan: 0.6 });
+  k.tone(t + END, hz('D2'), { type: 'triangle', a: 0.005, hold, d: 0.3, g: 0.18, trem: 0.6, tremRate: 15, rev: 0.1 });
+  k.tone(t + END, hz('D3'), { type: 'triangle', a: 0.005, hold, d: 0.3, g: 0.1, rev: 0.1 });
+  k.noise(t + END + 0.1, { f: 2000, q: 0.7, a: hold * 0.8, d: 0.12, g: 0.15, am: 1, amRate: 28, rev: 0.15 });
+  const rain = [];
+  for (let i = 0; i < 18; i++) rain.push({ at: END + 0.05 + i * 0.058, f: hz([98, 102, 105, 110][i % 4] - 12 * Math.floor(i / 8) - (i % 4 === 3 ? 12 : 0)), d: 0.3 });
+  bells(k, t, rain, { ratio: 3.5, idx: 1.3, g: 0.13, rev: 0.45 });
+  sparkle(k, t, 1.0, { at: END + 0.2, n: 12, g: 0.08, shift: 2 });
+  for (let at = A + 0.25; at < END + 0.9; at += 0.45 + rnd() * 0.3) { // fireworks: a thump and a crackle
+    const pan = (rnd() - 0.5) * 1.6;
+    k.tone(t + at, 190, { f2: 70, glide: 0.1, a: 0.001, d: 0.16, g: 0.14, rev: 0.25, pan });
+    k.noise(t + at + 0.02, { type: 'highpass', f: 4500, a: 0.004, d: 0.4, g: 0.12, am: 0.9, amRate: 38 + rnd() * 25, rev: 0.3, pan });
+  }
+  coins(k, t, END + hold - 0.3, { at: 0.35, rate: 19, g: 0.1, slow: 0.3 });
+  // and the button on it: a ding and a boing
+  const DING = END + hold + 0.2;
+  bell(k, t + DING, 'D7', { d: 0.7, g: 0.22, rev: 0.45 });
+  bell(k, t + DING, 'A7', { d: 0.5, g: 0.1, ratio: 2.76, rev: 0.45 });
+  tick(k, t + DING, { g: 0.8 });
+  k.tone(t + DING + 0.14, 220, { type: 'triangle', path: [[0.07, 440], [0.14, 250], [0.21, 400], [0.28, 270], [0.36, 350]], lp: 1800, a: 0.004, hold: 0.22, d: 0.16, g: 0.15, rev: 0.2 });
 }
 
-// ---------------------------------------------------------------- the shop
+// ----- the extras that ride on a win
+// LUCKY DROP (it rolled in by itself): a cheeky twinkle and a wink.
+function lucky(k, t) {
+  bells(k, t, [{ at: 0, f: hz('E6'), d: 0.07 }, { at: 0.06, f: hz('G6'), d: 0.07 }, { at: 0.12, f: hz('E7'), d: 0.32 }], { ratio: 2, idx: 1.4, g: 0.2, rev: 0.3, pan: -0.3 });
+  k.tone(t + 0.02, 520, { type: 'triangle', f2: 1500, glide: 0.12, a: 0.004, d: 0.14, g: 0.11, rev: 0.2, pan: -0.3 });
+}
+// It paid twice: ding-ding, ding-ding.
+function twin(k, t) {
+  for (const at of [0, 0.11]) {
+    const pan = at ? 0.35 : -0.35;
+    bells(k, t + at, [{ at: 0, f: hz('G6'), d: 0.05 }, { at: 0.045, f: hz('G6'), d: 0.2 }], { ratio: 3.5, idx: 1.4, g: 0.2, rev: 0.25, pan });
+    k.fm(t + at, hz('D7'), { ratio: 2.76, idx: 1.2, d: 0.14, g: 0.09, rev: 0.25, pan });
+  }
+}
+// Every tenth prize: a bonus hit.
+function tenth(k, t) {
+  kick(k, t, 0.8);
+  snare(k, t, 0.6);
+  brass(k, t, mel([['G5', 1], ['C6', 3]], 0.07), { g: 0.17, r: 0.07 });
+  brass(k, t, mel([['E5', 1], ['G5', 3]], 0.07), { g: 0.12, pan: -0.3, r: 0.07 });
+  bells(k, t, run(['C6', 'E6', 'G6', 'C7'], 0.05, 0.3, 0.07), { ratio: 2, idx: 1.5, g: 0.17 });
+}
+// A prize you own levelled up: a rising blip.
+function levelUp(k, t) {
+  k.seq(t, run(['C5', 'E5', 'G5', 'C6'], 0.045, 0.06), { type: 'square', lp: { f: 1500, peak: 3200, a: 0.005 }, g: 0.13, rev: 0.12 });
+  bell(k, t + 0.135, 'C7', { d: 0.28, g: 0.15 });
+}
+// "New!" on top of a reveal: two tiny high pings.
+function newTag(k, t) {
+  bells(k, t, [{ at: 0, f: hz('A6'), d: 0.07 }, { at: 0.065, f: hz('E7'), d: 0.28 }], { ratio: 2, idx: 1.2, g: 0.17, rev: 0.4, pan: 0.25 });
+  k.noise(t, { type: 'highpass', f: 9000, a: 0.002, d: 0.1, g: 0.07, rev: 0.2 });
+}
 
-// Ka-ching: the drawer knocks open, the bell rings, coins settle.
-function upgrade(k, t) {
+// The reveal card flips up while the win's own jingle is still playing: only the card and a shimmer, bigger for
+// rarer. o.rank: 0 (common) .. 5 (mythic).
+const CARD_NOTES = ['G5', 'C6', 'E6', 'G6', 'B6', 'D7', 'G7'];
+function card(k, t, o = {}) {
+  const rank = Math.round(clamp(num(o.rank, 0), 0, 5));
+  flip(k, t);
+  bells(k, t, run(CARD_NOTES.slice(0, 2 + rank), 0.045, 0.3, 0.03), { ratio: 2, idx: 1, g: 0.15, rev: 0.4, pan: 0.2 });
+  if (rank >= 3) sparkle(k, t, 0.3 + 0.12 * rank, { at: 0.15, n: 2 + rank * 2, g: 0.09 });
+}
+
+// ---------------------------------------------------------------- prizes drop in, crates
+
+// A prize pops out of the hatch. o.from: 'free' (the PRIZE GUY: a soft pop and a puff of air), 'fever' (a pop
+// with a ping), 'crate' (a tumbling run: every prize of a crate pops a step further along, left and right, and
+// every other one knocks on wood). o.step: how many came just before it.
+const TUMBLE = [0, 3, 1, 4, 2, 5, 3, 6, 4, 7]; // two steps up, one back
+function spawn(k, t, o = {}) {
+  const rnd = k.g.rnd;
+  const i = Math.max(0, Math.round(num(o.step, 0)));
+  if (o.from === 'crate') {
+    const pan = (i % 2 ? 0.5 : -0.1) + (rnd() - 0.5) * 0.2; // the hatch is right of the middle
+    pop(k, t, hz(penta(TUMBLE[i % TUMBLE.length] + 2 * (Math.floor(i / TUMBLE.length) % 2), 60)), 0.85, pan);
+    if (i % 2) thunk(k, t + 0.012, { g: 0.26, f: 230 + (i % 5) * 26, pan });
+    else k.noise(t, { f: 2600 + rnd() * 1500, q: 1.2, a: 0.003, d: 0.05, g: 0.2, rev: 0.08, pan });
+  } else if (o.from === 'fever') {
+    pop(k, t, hz(penta((i % 5) + 2, 72)), 0.8, 0.2);
+    k.fm(t + 0.01, hz(penta((i % 5) + 5, 84)), { ratio: 2, idx: 1.2, d: 0.2, g: 0.1, rev: 0.3, pan: 0.2 });
+  } else {
+    pop(k, t, hz(i % 2 ? 'G4' : 'E4'), 0.85, 0.2);
+    k.noise(t, { f: 1800, f2: 700, glide: 0.12, q: 1, a: 0.004, d: 0.13, g: 0.16, rev: 0.1, pan: 0.2 });
+  }
+}
+// A wooden crate thunks down on the machine and its lid cracks open. o.n: 3 (FORKLIFT) lands three of them and
+// splits louder.
+function crate(k, t, o = {}) {
+  const rnd = k.g.rnd;
+  const big = num(o.n, 1) >= 3;
+  const lands = big ? [0, 0.1, 0.2] : [0];
+  lands.forEach((at, i) => {
+    thunk(k, t + at, { g: i ? 0.7 : 0.85, f: 150 + i * 22, pan: [0.1, -0.3, 0.45][i] });
+    k.tone(t + at, 95, { f2: 48, glide: 0.09, a: 0.001, d: 0.2, g: 0.3, rev: 0.05 });
+  });
+  const open = lands[lands.length - 1] + 0.13;
+  // the lid: a sharp split, splinters, and the nails squeal
+  k.noise(t + open, { f: 1600, q: 0.7, a: 0.001, d: 0.1, g: big ? 1.05 : 0.9, rev: 0.12 });
+  k.noise(t + open, { type: 'highpass', f: 4000, a: 0.001, d: 0.04, g: 0.3, rev: 0.1 });
+  k.tone(t + open, 420, { type: 'triangle', f2: 180, glide: 0.05, a: 0.001, d: 0.08, g: 0.3, rev: 0.1 });
+  for (let i = 0, at = open + 0.03; i < (big ? 9 : 5); i++, at += 0.02 + rnd() * 0.045) {
+    k.noise(t + at, { f: 1800 + rnd() * 2600, q: 3, a: 0.001, d: 0.018 + rnd() * 0.02, g: 0.4 + rnd() * 0.25, rev: 0.08, pan: rnd() - 0.5 });
+  }
+  k.tone(t + open + 0.02, 240, { type: 'sawtooth', path: [[0.08, 330], [0.2, 280]], lp: 1400, q: 3, a: 0.01, hold: 0.12, d: 0.08, g: 0.1, vib: 0.03, vibRate: 29, rev: 0.15 });
+  if (big) whoosh(k, t + open, { f1: 600, f2: 4500, dur: 0.35, g: 0.14 });
+}
+// The crate was free: a little "free!" ding.
+function crateFree(k, t) {
+  bells(k, t, [{ at: 0, f: hz('E6'), d: 0.06 }, { at: 0.06, f: hz('B6'), d: 0.07 }, { at: 0.13, f: hz('E7'), d: 0.35 }], { ratio: 2.76, idx: 1.3, g: 0.2, rev: 0.3 });
+  k.noise(t, { type: 'highpass', f: 8000, a: 0.002, d: 0.08, g: 0.08, rev: 0.2 });
+  coins(k, t, 0.2, { at: 0.12, rate: 13, g: 0.06 });
+}
+
+// ---------------------------------------------------------------- the shop, machines
+
+// Ka-ching: the drawer knocks open, the bell rings, coins settle. o.level: the bell climbs a step a level.
+function upgrade(k, t, o = {}) {
+  const n = penta(Math.round(clamp(num(o.level, 1) - 1, 0, 10)), 76); // E5 .. E7
   clunk(k, t, { g: 0.8, f: 170, click: 2800 });
   k.noise(t, { f: 4200, q: 1.5, a: 0.002, d: 0.06, g: 0.2, am: 1, amRate: 60, rev: 0.05 }); // the ratchet of the drawer
-  bell(k, t + 0.075, 'B6', { d: 0.55, g: 0.22, idx: 1.3 });
-  bell(k, t + 0.075, 'E7', { d: 0.45, g: 0.15, ratio: 2.76, idx: 1.2 });
+  k.tone(t + 0.02, hz(n) / 2, { type: 'triangle', f2: hz(n), glide: 0.06, a: 0.003, d: 0.08, g: 0.1, rev: 0.1 });
+  k.fm(t + 0.075, hz(n), { ratio: 3.5, idx: 1.3, d: 0.55, g: 0.22, rev: 0.3 });
+  k.fm(t + 0.075, hz(n + 7), { ratio: 2.76, idx: 1.2, d: 0.45, g: 0.15, rev: 0.3 });
   coins(k, t, 0.3, { at: 0.1, rate: 15, g: 0.08 });
 }
-// BIGGER MACHINE: it powers up, clanks into shape and lands on a huge chord.
-function stage(k, t) {
+// AUTO CLAW wakes up: a robot chirps, and ends on a question.
+function robot(k, t) {
+  const rnd = k.g.rnd;
+  const notes = [84, 91, 79, 96, 88, 93, 86, 98];
+  const steps = notes.map((m, i) => ({ at: i * 0.055, f: hz(m) * (1 + (rnd() - 0.5) * 0.03), d: 0.05 }));
+  k.seq(t, steps, { type: 'square', shape: 'hold', glide: 0.02, lp: { f: 2000, peak: 5000, a: 0.004 }, g: 0.12, rev: 0.12 });
+  servo(k, t, 0.12, { f1: 500, f2: 900, g: 0.5, teeth: 90 });
+  k.tone(t + 0.46, hz('C6'), { type: 'square', f2: hz('G6'), glide: 0.12, lp: 4000, a: 0.004, hold: 0.09, d: 0.08, g: 0.11, rev: 0.15 });
+}
+// A new machine opens: it powers up (the arcade sweep), clanks into shape and lands on a huge chord.
+function unlock(k, t) {
   clunk(k, t, { g: 1, f: 110 });
   const rise = 1.3;
   // the motor winds up
@@ -404,180 +536,54 @@ function stage(k, t) {
   whistle(k, t + rise + 0.25, 700, 2400, 0.35, { g: 0.07 });
 }
 
-// ---------------------------------------------------------------- crates
-
-function thunk(k, t, o = {}) {
-  const g = o.g ?? 1;
-  const f = o.f ?? 200;
-  k.tone(t, f, { f2: f * 0.45, glide: 0.07, a: 0.001, d: 0.13, g: 0.28 * g, rev: 0.06, pan: o.pan });
-  k.tone(t, f * 2.1, { type: 'triangle', a: 0.001, d: 0.06, g: 0.42 * g, rev: 0.06, pan: o.pan });
-  k.noise(t, { f: 520, q: 2.5, a: 0.001, d: 0.07, g: 1.1 * g, rev: 0.06, pan: o.pan });
-  k.noise(t, { f: 1900, q: 1.5, a: 0.001, d: 0.03, g: 0.3 * g, rev: 0.06, pan: o.pan });
-}
-function rustle(k, t, dur, g = 1) {
-  const rnd = k.g.rnd;
-  for (let at = 0; at < dur; at += 0.035 + rnd() * 0.05) k.noise(t + at, { f: 2200 + rnd() * 2600, q: 1.1, a: 0.004, d: 0.035 + rnd() * 0.04, g: (0.15 + rnd() * 0.12) * g, rev: 0.08, pan: (rnd() - 0.5) * 0.8 });
-}
-function crate(k, t) {
-  thunk(k, t);
-  rustle(k, t + 0.05, 0.24);
-  // something rattles inside while the crate shakes
-  for (const [at, f, g] of [[0.27, 250, 0.3], [0.44, 280, 0.36], [0.6, 320, 0.42]]) thunk(k, t + at, { f, g, pan: at > 0.3 && at < 0.5 ? 0.4 : -0.4 });
-}
-function crate10(k, t) {
-  for (let i = 0; i < 6; i++) thunk(k, t + i * 0.075, { g: i ? 0.75 : 1, f: 180 + i * 18, pan: (i % 2 ? 0.4 : -0.4) * (i ? 1 : 0) });
-  rustle(k, t + 0.05, 0.5, 0.9);
-  bells(k, t, run([72, 74, 76, 79, 81, 84], 0.075, 0.1, 0.02), { ratio: 2, idx: 1.2, g: 0.09 });
-}
-function crate100(k, t) {
-  for (let i = 0, at = 0; i < 11; i++, at += 0.085 * 0.92 ** i) thunk(k, t + at, { g: i ? 0.7 : 1, f: 170 + i * 16, pan: (i % 2 ? 0.5 : -0.5) * (i ? 1 : 0) });
-  rustle(k, t + 0.05, 0.7, 1);
-  bells(k, t, run([60, 64, 67, 72, 76, 79, 84, 88, 91, 96], 0.058, 0.1, 0.02), { ratio: 2, idx: 1.3, g: 0.1 });
-  k.noise(t, { f: 700, f2: 5000, glide: 0.65, q: 1, a: 0.5, d: 0.2, g: 0.13, rev: 0.2 });
+// A walk to another machine: a whoosh past, and its lights blink hello.
+function machine(k, t) {
+  tick(k, t, { g: 0.5, f: 1500 });
+  k.noise(t, { f: 500, f2: 3600, glide: 0.2, q: 1, a: 0.012, hold: 0.1, d: 0.16, g: 0.3, rev: 0.2 });
+  k.tone(t, 180, { type: 'triangle', f2: 520, glide: 0.2, a: 0.01, hold: 0.1, d: 0.12, g: 0.1, rev: 0.15 });
+  bells(k, t, [{ at: 0.19, f: hz('G5'), d: 0.07 }, { at: 0.26, f: hz('C6'), d: 0.3 }], { ratio: 2, idx: 1.3, g: 0.17, rev: 0.3 });
 }
 
-// The reveal stingers. o.step: how many small pops came just before (the pitch climbs with a flurry).
-function pop(k, t, f, g = 1) {
-  k.tone(t, f, { f2: f * 2, glide: 0.035, a: 0.001, d: 0.075, g: 0.42 * g, rev: 0.08 });
-  k.noise(t, { f: f * 4, q: 1.5, a: 0.001, d: 0.018, g: 0.3 * g, rev: 0.05 });
+// ---------------------------------------------------------------- FEVER
+
+// The alarm goes, a siren climbs, the room whooshes up and lands on a hot chord (the music takes it from there).
+function feverStart(k, t) {
+  const step = 0.085;
+  const horn = [];
+  for (let i = 0; i < 8; i++) horn.push({ at: i * step, f: hz(i % 2 ? 'E5' : 'A5'), d: step });
+  k.seq(t, horn, { type: 'square', shape: 'hold', lp: { f: 900, peak: 2400, a: 0.01, q: 1.5 }, g: 0.24, rev: 0.15 });
+  k.seq(t, horn.map((s) => ({ ...s, f: s.f * 0.5 })), { type: 'sawtooth', shape: 'hold', lp: { f: 700, peak: 1800, a: 0.01 }, g: 0.19, rev: 0.1 });
+  const hitAt = 8 * step;
+  k.tone(t, 420, { type: 'sawtooth', f2: 1680, glide: hitAt, lp: 2400, q: 1.5, a: 0.02, hold: hitAt - 0.08, d: 0.08, g: 0.08, rev: 0.2, pan: 0.4 });
+  whoosh(k, t, { f1: 300, f2: 7000, dur: hitAt, a: 0.02, g: 0.2 });
+  k.noise(t, { f: 300, f2: 7000, glide: hitAt, q: 0.9, a: hitAt * 0.9, d: 0.06, g: 0.2, rev: 0.2 });
+  // the landing: C7#9, the hot chord
+  kick(k, t + hitAt, 0.8);
+  crash(k, t + hitAt, { g: 0.8, d: 0.9 });
+  const b = 0.1;
+  brass(k, t, mel([['C5', 5]], b, { at: hitAt }), { g: 0.17, bright: 4200 });
+  brass(k, t, mel([['Bb4', 5]], b, { at: hitAt }), { g: 0.12, pan: -0.35, bright: 4200 });
+  brass(k, t, mel([['E4', 5]], b, { at: hitAt }), { g: 0.12, pan: 0.35 });
+  brass(k, t, mel([['Eb5', 5]], b, { at: hitAt }), { g: 0.09, thin: true });
+  bass(k, t, [{ at: hitAt, f: hz('C3'), d: 5 * b }]);
+  bells(k, t + hitAt, run(['C5', 'Eb5', 'G5', 'Bb5', 'C6', 'Eb6', 'G6', 'C7'], 0.05, 0.2), { ratio: 2, idx: 1.6, g: 0.16 });
 }
-function revealC(k, t, o = {}) {
-  pop(k, t, hz(penta(Math.min(o.step || 0, 9), 60)), 1);
-}
-function revealU(k, t, o = {}) {
-  const i = Math.min(o.step || 0, 9);
-  pop(k, t, hz(penta(i, 67)), 0.9);
-  bells(k, t, [{ at: 0.005, f: hz(penta(i, 76)), d: 0.09 }, { at: 0.07, f: hz(penta(i + 2, 76)), d: 0.22 }], { ratio: 2, idx: 1.4, g: 0.2 });
-}
-function revealR(k, t) {
-  pop(k, t, hz('C5'), 0.9);
-  bells(k, t, run(['G5', 'C6', 'E6', 'G6', 'C7'], 0.048, 0.3, 0.01), { ratio: 3.5, idx: 1.4, g: 0.21, rev: 0.4 });
-  bells(k, t, run(['E6', 'G6', 'C7', 'E7', 'G7'], 0.048, 0.2, 0.034), { ratio: 2, idx: 1, g: 0.08, rev: 0.4, pan: 0.4 });
-  k.noise(t + 0.02, { type: 'highpass', f: 8000, a: 0.03, d: 0.35, g: 0.07, rev: 0.3 });
-}
-// EPIC: a strike, then a dreamy chord that swells open (Cmaj7 with a sharp four) and a bell on top.
-function revealE(k, t) {
-  pop(k, t, hz('C5'), 1);
-  bell(k, t, 'E5', { d: 0.5, g: 0.2 });
-  bell(k, t, 'B5', { d: 0.5, g: 0.13, pan: 0.3 });
-  kick(k, t, 0.6);
-  const chord = [['C4', -0.5], ['G4', 0.4], ['B4', -0.3], ['E5', 0.3], ['F#5', 0]];
-  for (const [n, pan] of chord) {
-    for (const det of [-10, 10]) k.tone(t, hz(n), { type: 'sawtooth', detune: det, lp: 420, lp2: 3600, lpGlide: 0.6, a: 0.55, hold: 0.12, d: 0.6, g: 0.065, pan, rev: 0.35 });
-  }
-  whoosh(k, t, { f1: 500, f2: 7000, dur: 0.62, g: 0.1 });
-  bells(k, t + 0.6, run(['E6', 'G6', 'B6', 'F#7'], 0.07, 0.5), { g: 0.17, rev: 0.45 });
-  sparkle(k, t, 0.5, { at: 0.7, n: 5, g: 0.08 });
-}
-// LEGENDARY: the golden fanfare.
-function revealL(k, t) {
-  const b = 0.085;
-  kick(k, t, 0.9);
-  crash(k, t, { g: 0.5, d: 0.6 });
-  bell(k, t, 'C6', { d: 0.4, g: 0.16 });
-  // three pick-up notes, then up the chord to a long golden six-nine
-  const top = [['G4'], ['G4'], ['G4'], ['C5', 3], ['E5', 2], ['G5', 2], ['A5', 2], ['G5', 2], ['C6', 9]];
-  const mid = [['E4'], ['E4'], ['E4'], ['G4', 3], ['C5', 2], ['E5', 2], ['F5', 2], ['D5', 2], ['A5', 9]];
-  const low = [['C4'], ['C4'], ['C4'], ['E4', 3], ['G4', 2], ['C5', 2], ['C5', 2], ['B4', 2], ['E5', 9]];
-  brass(k, t, mel(top, b), { g: 0.2, r: 0.25 });
-  brass(k, t, mel(mid, b), { g: 0.13, pan: -0.35, r: 0.25 });
-  brass(k, t, mel(low, b), { g: 0.11, pan: 0.35, r: 0.25 });
-  bass(k, t, mel([['C3', 3], ['C3', 3], ['E3', 2], ['C3', 2], ['F3', 2], ['G3', 2], ['C3', 9]], b), { r: 0.25 });
-  const hitAt = 14 * b;
-  kick(k, t + hitAt, 1);
-  crash(k, t + hitAt, { g: 0.9, d: 1.4 });
-  bells(k, t + hitAt, run(['C6', 'D6', 'E6', 'G6', 'A6', 'C7', 'D7', 'E7', 'G7'], 0.06, 0.55), { g: 0.16, rev: 0.4 });
-  sparkle(k, t, 1.1, { at: hitAt + 0.3, n: 10, g: 0.1 });
-  coins(k, t, 0.9, { at: hitAt + 0.05, rate: 14, g: 0.07 });
-}
-// MYTHIC, the 1 in 2,000: nine seconds of everything. An impact and a run up, a heroic fanfare, a key change
-// (of course), a slide whistle, sirens, fireworks, a coin shower all the way, a huge last chord with a drum
-// roll, bells raining down, a final ding and a boing.
-function revealM(k, t) {
-  const rnd = k.g.rnd;
-  const b = 0.13;
-  // 0.0: impact, and everything rushes up
-  kick(k, t, 0.65);
-  crash(k, t, { g: 1, d: 1.2 });
-  brass(k, t, mel([['C5', 2.5]], b), { g: 0.14, bright: 4200 });
-  brass(k, t, mel([['G4', 2.5]], b), { g: 0.1, pan: -0.4 });
-  brass(k, t, mel([['E4', 2.5]], b), { g: 0.1, pan: 0.4 });
-  bass(k, t, [{ at: 0, f: hz('C3'), d: 0.4 }]);
-  const scale = [72, 74, 76, 77, 79, 81, 83, 84, 86, 88, 89, 91, 93, 95, 96, 100, 103, 108];
-  bells(k, t, scale.map((m, i) => ({ at: 0.1 + i * 0.044, f: hz(m), d: 0.12 })), { ratio: 2, idx: 1.6, g: 0.17 });
-  whistle(k, t + 0.1, 380, 1900, 0.78, { g: 0.11 });
-  k.noise(t, { f: 300, f2: 8000, glide: 0.9, q: 1, a: 0.82, d: 0.08, g: 0.2, rev: 0.25 });
-  // 0.95: the theme, in C. Then again from the third phrase, a tone higher.
-  const A = 0.95;
-  const P1 = [['G4'], ['C5'], ['E5'], ['G5', 2], ['E5'], ['G5', 2]];
-  const P2 = [['A5'], ['A5'], ['A5'], ['G5', 2], ['F5'], ['E5'], ['D5']];
-  const P3 = [['G4'], ['C5'], ['E5'], ['G5', 2], ['E5'], ['C6', 2]];
-  const P4 = [['B5'], ['C6'], ['D6', 2], ['C6', 4]];
-  const H1 = [['E4'], ['G4'], ['C5'], ['E5', 2], ['C5'], ['E5', 2]];
-  const H2 = [['F5'], ['F5'], ['F5'], ['E5', 2], ['D5'], ['C5'], ['B4']];
-  const H3 = [['E4'], ['G4'], ['C5'], ['E5', 2], ['C5'], ['G5', 2]];
-  const H4 = [['G5'], ['G5'], ['B5', 2], ['G5', 4]];
-  const L1 = [['C4'], ['E4'], ['G4'], ['C5', 2], ['G4'], ['C5', 2]];
-  const L2 = [['C5'], ['C5'], ['C5'], ['C5', 2], ['A4'], ['G4'], ['G4']];
-  const L3 = [['C4'], ['E4'], ['G4'], ['C5', 2], ['G4'], ['E5', 2]];
-  const L4 = [['D5'], ['E5'], ['G5', 2], ['E5', 4]];
-  const B1 = [['C3', 3], ['C3', 2], ['G2', 1], ['C3', 2]];
-  const B2 = [['F3', 3], ['F3', 2], ['G3', 1], ['G2', 2]];
-  const B3 = [['E3', 3], ['E3', 2], ['A2', 1], ['A2', 2]];
-  const B4 = [['G2', 2], ['G2', 2], ['C3', 4]];
-  const KEY = A + 32 * b; // where the key change lands
-  const END = KEY + 14 * b; // where the last chord lands (after a two-step drum roll)
-  const lines = [[P1, P2, P3, P4, 0.2, 0, 4000], [H1, H2, H3, H4, 0.13, -0.4, 3400], [L1, L2, L3, L4, 0.11, 0.4, 3400]];
-  for (const [a1, a2, a3, a4, g, pan, bright] of lines) {
-    const steps = [...mel([...a1, ...a2, ...a3, ...a4], b, { at: A }), ...mel([...a3, ...a4.slice(0, -1)], b, { at: KEY, shift: 2 })];
-    brass(k, t, steps, { g, pan, bright });
-  }
-  bass(k, t, [...mel([...B1, ...B2, ...B3, ...B4], b, { at: A }), ...mel([...B3, ...B4.slice(0, -1)], b, { at: KEY, shift: 2 })]);
-  // bells double the tune an octave up
-  bells(k, t, [...mel([...P1, ...P2, ...P3, ...P4], b, { at: A, shift: 12 }), ...mel([...P3, ...P4.slice(0, -1)], b, { at: KEY, shift: 14 })], { ratio: 3.5, idx: 1.2, g: 0.085, rev: 0.35 });
-  // a march under it: kick on one and five, snare on three and seven, a roll into every fourth phrase
-  for (let u = 0; u < 44; u += 4) if (u !== 32) (u % 8 ? snare : kick)(k, t + A + u * b, 0.75);
-  for (const at of [A + 22 * b, KEY - 2 * b, END - 2 * b]) k.noise(t + at, { f: 2200, q: 0.7, a: 0.01, hold: 2 * b - 0.04, d: 0.03, g: 0.2, am: 1, amRate: 27, rev: 0.1 });
-  // the key change: sirens, a whistle up, a cymbal, a choir of saws holding the new chord
-  kick(k, t + KEY, 0.55);
-  crash(k, t + KEY, { g: 0.7, d: 1.2 });
-  whistle(k, t + KEY - 0.45, 600, 2300, 0.45, { g: 0.1 });
-  siren(k, t + KEY, 2.0, { g: 0.065, lo: 740, hi: 1110, per: 0.36, pan: -0.6 });
-  siren(k, t + KEY + 0.18, 1.8, { g: 0.05, lo: 932, hi: 1397, per: 0.36, pan: 0.6 });
-  // fireworks: a thump and a crackle, here and there
-  for (let at = A + 0.3; at < END + 0.9; at += 0.7 + rnd() * 0.5) {
-    const pan = (rnd() - 0.5) * 1.6;
-    k.tone(t + at, 190, { f2: 70, glide: 0.1, a: 0.001, d: 0.16, g: 0.14, rev: 0.25, pan });
-    k.noise(t + at + 0.02, { type: 'highpass', f: 4500, a: 0.004, d: 0.4, g: 0.12, am: 0.9, amRate: 38 + rnd() * 25, rev: 0.3, pan });
-  }
-  coins(k, t, END - A + 0.6, { at: A, rate: 15, g: 0.075, slow: 0.1 });
-  // the last chord: D major, as wide as it goes, with a drum roll, and bells raining down
-  const hold = 1.45;
-  kick(k, t + END, 0.6);
-  crash(k, t + END, { g: 0.9, d: 2.2 });
-  for (const [n, g, pan] of [['D6', 0.14, 0], ['A5', 0.09, -0.4], ['F#5', 0.09, 0.4], ['D5', 0.075, -0.2], ['A4', 0.065, 0.2]]) brass(k, t, [{ at: END, f: hz(n), d: hold }], { g, pan, bright: 4200, r: 0.35 });
-  k.tone(t + END, hz('D2'), { type: 'triangle', a: 0.005, hold, d: 0.3, g: 0.18, trem: 0.6, tremRate: 15, rev: 0.1 });
-  k.tone(t + END, hz('D3'), { type: 'triangle', a: 0.005, hold, d: 0.3, g: 0.1, rev: 0.1 });
-  k.noise(t + END + 0.1, { f: 2000, q: 0.7, a: hold * 0.8, d: 0.12, g: 0.16, am: 1, amRate: 28, rev: 0.15 });
-  const rain = [];
-  for (let i = 0; i < 22; i++) rain.push({ at: END + 0.05 + i * 0.062, f: hz([98, 102, 105, 110][i % 4] - 12 * Math.floor(i / 8) - (i % 4 === 3 ? 12 : 0)), d: 0.3 });
-  bells(k, t, rain, { ratio: 3.5, idx: 1.3, g: 0.13, rev: 0.45 });
-  sparkle(k, t, 1.3, { at: END + 0.2, n: 14, g: 0.08, shift: 2 });
-  coins(k, t, 1.6, { at: END + 0.1, rate: 20, g: 0.085, shift: 2 });
-  // and the button on it: a ding and a boing
-  const DING = END + hold + 0.32;
-  bell(k, t + DING, 'D7', { d: 0.9, g: 0.22, rev: 0.45 });
-  bell(k, t + DING, 'A7', { d: 0.6, g: 0.1, ratio: 2.76, rev: 0.45 });
-  tick(k, t + DING, { g: 0.8 });
-  k.tone(t + DING + 0.16, 220, { type: 'triangle', path: [[0.07, 440], [0.14, 250], [0.21, 400], [0.28, 270], [0.36, 350]], lp: 1800, a: 0.004, hold: 0.25, d: 0.2, g: 0.15, rev: 0.2 });
-}
-// "New!" on top of a reveal: two tiny high pings.
-function newTag(k, t) {
-  bells(k, t, [{ at: 0, f: hz('A6'), d: 0.07 }, { at: 0.065, f: hz('E7'), d: 0.28 }], { ratio: 2, idx: 1.2, g: 0.17, rev: 0.4, pan: 0.25 });
-  k.noise(t, { type: 'highpass', f: 9000, a: 0.002, d: 0.1, g: 0.07, rev: 0.2 });
+// FEVER is over: the motors wind down, steam, and the tally clicks up to the pay chime.
+function feverEnd(k, t) {
+  k.tone(t, 520, { type: 'sawtooth', f2: 95, glide: 0.75, lp: 2400, lp2: 380, lpGlide: 0.75, q: 2, a: 0.006, hold: 0.5, d: 0.27, g: 0.17, trem: 0.4, tremRate: 21, rev: 0.12 });
+  k.tone(t, 330, { type: 'triangle', f2: 82, glide: 0.75, a: 0.005, hold: 0.45, d: 0.3, g: 0.16, rev: 0.1 });
+  k.noise(t, { type: 'highpass', f: 7000, f2: 1800, glide: 0.8, a: 0.006, d: 0.8, g: 0.22, rev: 0.15 });
+  const steps = [];
+  for (let i = 0; i < 8; i++) steps.push({ at: 0.14 + i * 0.055, f: hz(penta(i, 72)), d: 0.05 });
+  k.seq(t, steps, { type: 'triangle', g: 0.16, rev: 0.1 });
+  const at = 0.14 + 8 * 0.055 + 0.03;
+  bell(k, t + at, 'C7', { d: 0.5, g: 0.2 });
+  bell(k, t + at, 'E7', { d: 0.4, g: 0.12, ratio: 2.76 });
+  bell(k, t + at + 0.09, 'G7', { d: 0.4, g: 0.1, ratio: 2.76, pan: 0.3 });
+  coins(k, t, 0.4, { at: at + 0.02, rate: 15, g: 0.085 });
 }
 
-// ---------------------------------------------------------------- sets, crates unlocking, the ending
+// ---------------------------------------------------------------- sets, the ending
 
 function setDone(k, t) {
   bells(k, t, run(['C5', 'E5', 'G5', 'C6'], 0.06, 0.2), { ratio: 2, idx: 1.5, g: 0.34 });
@@ -612,51 +618,27 @@ function setFull(k, t) {
   sparkle(k, t, 1, { at: at + 1, n: 9, g: 0.09 });
   coins(k, t, 1.2, { at: at + 0.5, rate: 16, g: 0.08 });
 }
-// A lock opens: two clicks, the bolt, the hinge, and a glimpse of something shiny (it does not resolve: go and buy it).
-function unlock(k, t) {
-  tick(k, t, { g: 1, f: 3200 });
-  k.fm(t, 1250, { ratio: 1.41, idx: 2.5, d: 0.05, g: 0.16, rev: 0.15 });
-  tick(k, t + 0.09, { g: 1, f: 2600 });
-  k.fm(t + 0.09, 980, { ratio: 1.41, idx: 2.5, d: 0.05, g: 0.16, rev: 0.15 });
-  clunk(k, t + 0.2, { g: 0.9, f: 160 });
-  k.fm(t + 0.2, 520, { ratio: 1.41, idx: 3, d: 0.18, g: 0.14, rev: 0.25 });
-  // the hinge
-  k.tone(t + 0.3, 190, { type: 'sawtooth', path: [[0.1, 250], [0.2, 215], [0.34, 320]], lp: 1300, q: 3, a: 0.03, hold: 0.24, d: 0.1, g: 0.09, vib: 0.03, vibRate: 31, rev: 0.2 });
-  bells(k, t + 0.58, run(['E5', 'G5', 'B5', 'F#6'], 0.13, 0.6), { ratio: 3.5, idx: 1.5, g: 0.2, rev: 0.5 });
-  bells(k, t + 0.58, run(['E6', 'G6', 'B6', 'F#7'], 0.13, 0.4, 0.065), { ratio: 2, idx: 1, g: 0.07, rev: 0.5, pan: 0.4 });
-  whoosh(k, t + 0.5, { f1: 800, f2: 7000, dur: 0.6, g: 0.07, rev: 0.3 });
-}
-// All 78: a little victory tune, four bars and a tag.
+// All 66: a little victory tune, two bars and a tag. About four seconds.
 function ending(k, t) {
-  const u = 0.14;
-  const T = [['E5'], ['G5'], ['C6', 2], ['B5'], ['A5'], ['G5', 2],
-    ['A5'], ['F5'], ['A5', 2], ['G5'], ['D5'], ['G5', 2],
-    ['E5'], ['G5'], ['C6', 2], ['D6'], ['E6'], ['D6'], ['C6'],
-    ['A5'], ['C6'], ['B5'], ['D6'], ['C6', 3], [null, 1], ['C6'], ['C6'], ['C6', 7]];
-  const M = [['C5'], ['E5'], ['G5', 2], ['G5'], ['F5'], ['E5', 2],
-    ['F5'], ['C5'], ['F5', 2], ['D5'], ['B4'], ['D5', 2],
-    ['C5'], ['E5'], ['G5', 2], ['B5'], ['C6'], ['B5'], ['A5'],
-    ['F5'], ['A5'], ['G5'], ['B5'], ['G5', 3], [null, 1], ['G5'], ['G5'], ['G5', 7]];
-  const L = [['G4'], ['C5'], ['E5', 2], ['D5'], ['C5'], ['C5', 2],
-    ['C5'], ['A4'], ['C5', 2], ['B4'], ['G4'], ['B4', 2],
-    ['G4'], ['C5'], ['E5', 2], ['G5'], ['G5'], ['G5'], ['E5'],
-    ['C5'], ['F5'], ['D5'], ['G5'], ['E5', 3], [null, 1], ['E5'], ['E5'], ['E5', 7]];
-  const B = [['C3', 2], ['C3', 2], ['E3', 2], ['E3', 2], ['F3', 2], ['F3', 2], ['G3', 2], ['G2', 2],
-    ['C3', 2], ['E3', 2], ['G3', 2], ['A3', 2], ['F3', 2], ['G3', 2], ['C3', 3], [null, 1], ['C3'], ['C3'], ['C3', 7]];
+  const u = 0.13;
+  const T = [['E5'], ['G5'], ['C6', 2], ['B5'], ['A5'], ['G5', 2], ['A5'], ['C6'], ['B5'], ['D6'], ['C6', 3], [null, 1], ['C6'], ['C6'], ['C6', 7]];
+  const M = [['C5'], ['E5'], ['G5', 2], ['G5'], ['F5'], ['E5', 2], ['F5'], ['A5'], ['G5'], ['B5'], ['G5', 3], [null, 1], ['G5'], ['G5'], ['G5', 7]];
+  const L = [['G4'], ['C5'], ['E5', 2], ['D5'], ['C5'], ['C5', 2], ['C5'], ['F5'], ['D5'], ['G5'], ['E5', 3], [null, 1], ['E5'], ['E5'], ['E5', 7]];
+  const B = [['C3', 2], ['C3', 2], ['E3', 2], ['E3', 2], ['F3', 2], ['G3', 2], ['C3', 3], [null, 1], ['C3'], ['C3'], ['C3', 7]];
   brass(k, t, mel(T, u, { len: 0.92 }), { g: 0.2, bright: 3800, r: 0.4 });
   brass(k, t, mel(M, u, { len: 0.92 }), { g: 0.13, pan: -0.35, r: 0.4 });
   brass(k, t, mel(L, u, { len: 0.92 }), { g: 0.11, pan: 0.35, r: 0.4 });
   bass(k, t, mel(B, u), { r: 0.4 });
   bells(k, t, mel(T, u, { shift: 12 }), { ratio: 3.5, idx: 1.2, g: 0.085, rev: 0.35 });
-  for (let i = 0; i < 28; i += 2) (i % 4 ? snare : kick)(k, t + i * u, 0.7);
-  k.noise(t + 26 * u, { f: 2200, q: 0.7, a: 0.01, hold: 2 * u - 0.04, d: 0.03, g: 0.2, am: 1, amRate: 26, rev: 0.1 });
-  const tag = 32 * u;
-  for (const at of [28, 32, 33, 34]) kick(k, t + at * u, 1);
-  crash(k, t + 28 * u, { g: 0.7, d: 0.6 });
-  crash(k, t + (tag + 2 * u), { g: 1.1, d: 2 });
+  for (let i = 0; i < 12; i += 2) (i % 4 ? snare : kick)(k, t + i * u, 0.7);
+  k.noise(t + 10 * u, { f: 2200, q: 0.7, a: 0.01, hold: 2 * u - 0.04, d: 0.03, g: 0.2, am: 1, amRate: 26, rev: 0.1 });
+  const tag = 16 * u;
+  for (const at of [12, 16, 17, 18]) kick(k, t + at * u, 1);
+  crash(k, t + 12 * u, { g: 0.7, d: 0.6 });
+  crash(k, t + tag + 2 * u, { g: 1.1, d: 1.6 });
   bells(k, t + tag + 2 * u, run(['C6', 'E6', 'G6', 'C7', 'E7', 'G7', 'C8'], 0.065, 0.6), { g: 0.16, rev: 0.45 });
-  sparkle(k, t, 1.2, { at: tag + 0.5, n: 12, g: 0.09 });
-  coins(k, t, 1.7, { at: tag + 0.3, rate: 17, g: 0.085 });
+  sparkle(k, t, 1.0, { at: tag + 0.5, n: 11, g: 0.09 });
+  coins(k, t, 1.4, { at: tag + 0.3, rate: 17, g: 0.085 });
   whistle(k, t + tag - 0.2, 600, 2100, 0.45, { g: 0.08 });
 }
 
@@ -686,20 +668,11 @@ function uiClose(k, t) {
   bells(k, t, [{ at: 0, f: hz('G5'), d: 0.055 }, { at: 0.055, f: hz('C5'), d: 0.14 }], { ratio: 2, idx: 1.2, g: 0.2, rev: 0.1 });
   k.noise(t, { f: 4500, f2: 1200, glide: 0.11, q: 1, a: 0.005, d: 0.12, g: 0.1, rev: 0.1 });
 }
-// The lever comes down: three ratchet clicks, a spring, and it knocks home.
-function uiLever(k, t) {
-  for (let i = 0; i < 3; i++) tick(k, t + i * 0.028, { g: 0.7 + i * 0.1, f: 2600 - i * 350 });
-  k.tone(t, 420, { type: 'triangle', f2: 130, glide: 0.11, a: 0.002, d: 0.13, g: 0.26, rev: 0.05 });
-  clunk(k, t + 0.1, { g: 0.9 });
-  k.tone(t + 0.1, 300, { type: 'triangle', path: [[0.04, 370], [0.08, 290], [0.12, 340], [0.17, 300]], a: 0.002, hold: 0.06, d: 0.14, g: 0.09, rev: 0.1 }); // the spring
-}
-// The bet changes: a chip clicks onto (or off) the stack. o.dir: +1 up, -1 down, 0 unknown.
-function uiBet(k, t, o = {}) {
-  const dir = o.dir || 0;
-  const a = dir < 0 ? 'A5' : 'E5';
-  const z = dir < 0 ? 'E5' : dir > 0 ? 'A5' : 'G5';
-  k.noise(t, { f: 3800, q: 3, a: 0.001, d: 0.02, g: 0.4, rev: 0.03 });
-  bells(k, t, [{ at: 0, f: hz(a), d: 0.045 }, { at: 0.045, f: hz(z), d: 0.12 }], { ratio: 2.76, idx: 1.6, g: 0.2, rev: 0.1 });
+// The DROP button: a chunky arcade button goes down (the machine's own clunk follows from the 'drop' event).
+function uiDrop(k, t) {
+  tick(k, t, { g: 1, f: 1800 });
+  k.tone(t, 330, { type: 'square', f2: 165, glide: 0.08, lp: 1600, a: 0.002, d: 0.11, g: 0.2, rev: 0.05 });
+  k.tone(t, 180, { f2: 90, glide: 0.06, a: 0.001, d: 0.08, g: 0.3, rev: 0.03 });
 }
 
 // ---------------------------------------------------------------- the table
@@ -710,44 +683,50 @@ function uiBet(k, t, o = {}) {
 // rank: of two celebrations at once the higher rank stays in front (3 the mythic and the ending, 2 the big ones).
 const S = (fn, len, level, gap, pri = 1, duck = null, rank = 1) => ({ fn, len, level, gap, pri, duck, rank });
 export const SOUNDS = {
-  spin: S(spin, (o) => (o.mode === 'fast' ? 0.12 : (o.dur ?? 1.1) + 0.45), 0.95, 0.1, 0),
-  win: S(win, (o) => (o.fast ? 0.5 : 1.1), 1.3, 0.11, 0),
-  bigMini: S(bigMini, 0.9, 1.0, 0.7, 1),
-  big: S(big, 2.1, 0.86, 2.5, 2, [0.6, 0.75]),
-  mega: S(mega, 3.4, 0.63, 5, 2, [0.45, 0.6]),
-  insane: S(insane, 5.2, 0.63, 7, 2, [0.35, 0.5], 2),
-  jackpot: S(jackpot, 4.8, 0.63, 12, 2, [0.35, 0.5], 2),
-  jackpotMini: S(jackpotMini, 1.7, 0.95, 1.5, 2, [0.6, 0.7]),
-  lucky: S(lucky, 0.9, 1.0, 1, 0),
-  refund: S(refund, 0.5, 1.0, 0.4, 0),
-  fire1: S(fire1, 0.6, 1.0, 0.3, 0),
-  fire2: S(fire2, 1.1, 1.0, 0.3, 1),
-  melt: S(melt, (o) => (o.fast ? 1.3 : 2.1), 0.68, 1.5, 2, [1, 0.7]),
-  more: S(more, 0.9, 0.95, 0.6, 1),
-  meltEnd: S(meltEnd, (o) => (o.fast ? 1.4 : 1.9), 1.05, 1.5, 1),
-  upgrade: S(upgrade, 1.1, 1.1, 0.09, 1),
-  stage: S(stage, 3.6, 0.64, 1, 2, [0.4, 0.6], 2),
-  crate: S(crate, 0.9, 1.0, 0.07, 1),
-  crate10: S(crate10, 0.9, 1.0, 0.07, 1),
-  crate100: S(crate100, 1.3, 0.95, 0.07, 1),
-  revealC: S(revealC, 0.3, 1.2, 0.045, 0),
-  revealU: S(revealU, 0.6, 1.15, 0.045, 0),
-  revealR: S(revealR, 1.1, 1.2, 0.1, 1),
-  revealE: S(revealE, 2.1, 0.95, 0.35, 1, [0.6, 1]),
-  revealL: S(revealL, 3.2, 0.63, 1.2, 2, [0.4, 0.6], 2),
-  revealM: S(revealM, 10.3, 0.7, 4, 2, [0.25, 0.45], 3),
+  // the claw
+  drop: S(drop, 0.5, 1.1, 0.15, 1),
+  land: S(land, 0.6, 1.0, 0.15, 1),
+  grab: S(grab, (o) => ((o.hold ?? 1) < 1 ? 0.9 : 0.6), 0.78, 0.15, 1),
+  miss: S(miss, 0.8, 1.0, 0.15, 1),
+  slip: S(slip, 1.0, 1.0, 0.3, 1),
+  release: S(release, 0.7, 1.15, 0.15, 1),
+  thud: S(thud, 0.4, 1.0, 0.18, 0),
+  motorStart: S(motorStart, 0.2, 1.0, 0.12, 0),
+  motorStop: S(motorStop, 0.25, 1.0, 0.12, 0),
+  winchTop: S(winchTop, 0.3, 1.0, 0.12, 0),
+  // wins
+  wonC: S(wonC, 0.5, 1.2, 0.09, 0),
+  wonU: S(wonU, 0.8, 1.2, 0.12, 0),
+  wonR: S(wonR, 1.2, 1.2, 0.35, 1),
+  wonE: S(wonE, 1.7, 0.8, 1.2, 1, [0.6, 1]),
+  wonL: S(wonL, 2.5, 0.67, 2.5, 2, [0.4, 0.6], 2),
+  wonM: S(wonM, 4.0, 0.72, 4, 2, [0.25, 0.45], 3),
+  lucky: S(lucky, 0.7, 1.0, 0.5, 0),
+  twin: S(twin, 0.7, 1.0, 0.4, 0),
+  tenth: S(tenth, 0.8, 0.8, 0.5, 1),
+  levelUp: S(levelUp, 0.7, 1.0, 0.3, 0),
   newTag: S(newTag, 0.8, 1.15, 0.1, 1),
-  set: S(setDone, 1.9, 0.59, 0.5, 2, [0.5, 0.7]),
-  setFull: S(setFull, 3.2, 0.63, 0.5, 2, [0.4, 0.6], 2),
-  unlock: S(unlock, 2.2, 0.95, 0.5, 1, [0.6, 1]),
-  ending: S(ending, 7.2, 0.64, 3, 2, [0.25, 0.45], 3),
+  card: S(card, 1.2, 1.2, 0.1, 1),
+  // prizes drop in, the shop, machines
+  spawn: S(spawn, 0.35, 1.2, 0.07, 0),
+  crate: S(crate, (o) => ((o.n || 1) >= 3 ? 1.0 : 0.8), 0.9, 0.07, 1),
+  crateFree: S(crateFree, 0.8, 1.1, 0.3, 1),
+  upgrade: S(upgrade, 1.1, 1.1, 0.09, 1),
+  robot: S(robot, 1.0, 1.4, 0.5, 1),
+  unlock: S(unlock, 3.6, 0.64, 2, 2, [0.4, 0.6], 2),
+  machine: S(machine, 0.9, 1.6, 0.2, 1),
+  feverStart: S(feverStart, 2.1, 0.68, 1.5, 2, [1, 0.7]),
+  feverEnd: S(feverEnd, 1.9, 1.05, 1.5, 1),
+  set: S(setDone, 1.9, 0.59, 2, 2, [0.5, 0.7]),
+  setFull: S(setFull, 3.2, 0.63, 2, 2, [0.4, 0.6], 2),
+  ending: S(ending, 4.5, 0.64, 3, 2, [0.25, 0.45], 3),
+  // interface
   uiClick: S(uiClick, 0.15, 1.0, 0.03, 1),
   uiBuy: S(uiBuy, 0.5, 1.3, 0.05, 1),
   uiDeny: S(uiDeny, 0.4, 1.25, 0.08, 1),
   uiTab: S(uiTab, 0.2, 1.3, 0.03, 1),
   uiOpen: S(uiOpen, 0.5, 1.5, 0.05, 1),
   uiClose: S(uiClose, 0.45, 1.6, 0.05, 1),
-  uiLever: S(uiLever, 0.6, 0.9, 0.1, 1),
-  uiBet: S(uiBet, 0.4, 1.4, 0.03, 1),
+  uiDrop: S(uiDrop, 0.3, 1.25, 0.08, 1),
 };
 export const lenOf = (name, o = {}) => { const l = SOUNDS[name].len; return typeof l === 'function' ? l(o) : l; };

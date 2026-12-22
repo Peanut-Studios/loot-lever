@@ -1,513 +1,658 @@
-// Loot Lever rules. Pure: no DOM, runs in Node (tests/playtest.mjs) and in the page.
-// docs/ARCHITECTURE.md describes the state, the actions and the events.
+// Loot Lever: the rules of the claw machine. Pure and runnable in Node (no DOM).
+// A Game owns the pit of prizes (physics.js), the claw, the coins and the collection.
+// `step(dt)` moves time; what happened is pushed to `events` (main.js hands them to scene, audio, ui).
+//
+// Events: drop { x, z }, land { y }, grab { uid, id, c, hold }, miss, slip { uid, id }, release { uid },
+//   won { id, rarity, value, isNew, level, levelUp, lucky, twin, tenth, x, z }, spawn { uid, id, from },
+//   crate { machine, n, price, free, drops: [ids] }, upgrade { id, level }, machine { ix }, unlock { ix },
+//   set { machine, kind: 'set' | 'full' }, fever_start, fever_end { paid }, thud { uid, speed }, ending.
+
 import {
-  SYMBOLS, WILD, FIRE, LEN_PAY, STAGES, RULES, BETS, LIMIT_COST, UPGRADES, UPGRADE_BY_ID,
-  RARITIES, LUCK_WEIGHT, CRATES, LOOT, LOOT_BY_ID, REGULAR_PER_CRATE, TOTAL_REGULAR,
+  BOX, CLAW, RULES, UPGRADES, UPGRADE_BY_ID, RARITIES, RARITY_BY_ID, RANK, LUCK_WEIGHT, MACHINES, PRIZES, PRIZE_BY_ID,
+  REGULAR_PER_MACHINE, TOTAL_REGULAR, prizeR, prizeWeight, prizeBase,
 } from './data.js';
 import { makeRng } from './rng.js';
-
-const SYM_W = SYMBOLS.reduce((a, s) => a + s.w, 0);
-const SHARE_SUM = SYMBOLS.reduce((a, s) => a + s.share, 0);
-
-// ---------------------------------------------------------------- pay-table math
-// Every cell is drawn on its own from the weights; WILD never lands on reel 1.
-// A symbol pays for a run of k reels from the left: value * LEN_PAY[k] * ways, where
-// ways = the product of its count on each reel (a WILD counts as `wildFactor` symbols).
-// symRuns() is the average of LEN_PAY[k] * ways for one symbol on one spin.
-export function symRuns(stage, sym, wildW, fireW, wildFactor = 1) {
-  const { cols, rows, minRun } = stage;
-  const W = SYM_W + wildW + fireW;
-  const p = sym.w / W;
-  const q = wildW / W;
-  const first = rows * (sym.w / (SYM_W + fireW)); // expected count on reel 1
-  const more = rows * (p + wildFactor * q); // expected count on a later reel
-  const none = (1 - p - q) ** rows; // chance a later reel has neither
-  let sum = 0;
-  for (let k = minRun; k <= cols; k++) sum += LEN_PAY[k] * first * more ** (k - 1) * (k < cols ? none : 1);
-  return sum;
-}
-// The value of each symbol on each machine, set so that before any bonus the machine
-// returns its `rtp` and every symbol brings in its `share` of it.
-export const STAGE_PAY = STAGES.map((st) => Object.fromEntries(
-  SYMBOLS.map((s) => [s.id, (st.rtp * s.share) / SHARE_SUM / symRuns(st, s, WILD.w, st.fire)]),
-));
-// Average return of a 1 coin bet on machine `ix` (no bonus multiplier).
-export function rawEV(ix, wildW, fireW, wildFactor = 1, symMult = null) {
-  let ev = 0;
-  for (const s of SYMBOLS) ev += STAGE_PAY[ix][s.id] * (symMult ? symMult[s.id] || 1 : 1) * symRuns(STAGES[ix], s, wildW, fireW, wildFactor);
-  return ev;
-}
-
-// Chance of `need` or more FIRE on a cols x rows grid.
-export function fireChance(stage, wildW, fireW, need = RULES.fireNeed) {
-  const f1 = fireW / (SYM_W + fireW);
-  const f = fireW / (SYM_W + wildW + fireW);
-  const binom = (n, p) => {
-    const out = [];
-    let c = 1;
-    for (let k = 0; k <= n; k++) { out.push(c * p ** k * (1 - p) ** (n - k)); c = (c * (n - k)) / (k + 1); }
-    return out;
-  };
-  const a = binom(stage.rows, f1);
-  const b = binom(stage.rows * (stage.cols - 1), f);
-  let below = 0;
-  for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) if (i + j < need) below += a[i] * b[j];
-  return 1 - below;
-}
+import { Pit, overChute } from './physics.js';
 
 export const lootLevel = (copies) => (copies > 0 ? Math.min(RULES.maxLootLevel, 1 + Math.floor(Math.log2(copies))) : 0);
-// Copies needed to reach `level`.
-export const copiesFor = (level) => 2 ** (level - 1);
+export const copiesFor = (level) => 2 ** (level - 1); // copies needed to reach `level`
 
 const blankStats = () => ({
-  wins: 0, biggestWin: 0, biggestX: 0, jackpots: 0, biggestJackpot: 0, meltdowns: 0, bestMeltdown: 0,
-  crates: Object.fromEntries(CRATES.map((c) => [c.id, 0])),
+  won: 0, drops: 0, grabs: 0, misses: 0, slips: 0, lucky: 0, crates: 0, free: 0, fevers: 0, bestFever: 0,
+  biggest: 0, biggestId: null, spentCrates: 0, spentUpgrades: 0,
   rarity: Object.fromEntries(RARITIES.map((r) => [r.id, 0])),
-  spentCrates: 0, spentUpgrades: 0, wagered: 0, luckiest: null, tiers: { big: 0, mega: 0, insane: 0 },
+  machines: Object.fromEntries(MACHINES.map((m) => [m.id, 0])),
 });
+
+const RAIL = { x: BOX.w / 2 - BOX.reach, z: BOX.d / 2 - BOX.reach };
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const NO_DROP = 0.55; // the claw may not go down this close to the chute's fence
 
 export class Game {
   constructor(seed) {
     this.rng = makeRng(seed);
     this.coins = RULES.startCoins;
-    this.lifetime = 0; // all coins ever won
-    this.spins = 0;
-    this.time = 0; // seconds played
+    this.lifetime = 0;
+    this.time = 0;
     this.up = Object.fromEntries(UPGRADES.map((u) => [u.id, 0]));
-    this.betIx = 0;
-    this.autoOn = false;
-    this.loot = {}; // loot id -> copies
-    this.crates = Object.fromEntries(CRATES.map((c) => [c.id, { bought: 0, dryL: 0, dryM: 0 }]));
-    this.melt = { left: 0, mult: 1, bet: 0, total: 0 };
-    this.pot = RULES.potSeed;
-    this.spin = null; // the spin in the air: { grid, bet, cost, free, t, dur, result }
-    this.gap = 0;
+    this.loot = {}; // prize id -> copies won
+    this.machine = 0; // the machine on screen
+    this.piles = MACHINES.map(() => null); // prize ids inside each machine that is not on screen (null: never opened)
+    this.crates = { bought: MACHINES.map(() => 0), dryL: 0, dryM: 0 };
+    this.fever = { pts: 0, left: 0, total: 0 };
+    this.autoOn = true;
+    this.input = { x: 0, z: 0 }; // the stick: -1..1 each way (z: -1 is away from the player)
+    this.claw = {
+      x: BOX.home.x, z: BOX.home.z, vx: 0, vz: 0, y: BOX.top, sx: 0, sz: 0, svx: 0, svz: 0, open: 1,
+      phase: 'ready', t: 0, held: null, c: 0, slip: 0, slipAt: 1, tx: null, tz: null, dropAt: false, calmDrop: false, shut: CLAW.shut,
+    };
+    this.pit = new Pit();
+    this.kin = Array.from({ length: 1 + CLAW.prongs * 2 }, () => ({ x: 0, y: 9, z: 0, r: CLAW.prongR, on: false }));
+    this.kin[0].r = CLAW.headR; this.kin[0].on = true;
+    this.pit.kin = this.kin;
+    this.queue = []; // prizes on their way in: { id, at, from }
+    this.trickle = RULES.trickleEvery;
+    this.idle = 9; // seconds since the player last touched the stick
+    this.think = 0;
+    this.aimUid = 0; // the prize AUTO CLAW is going for
+    this.missed = {}; // uid -> time until which AUTO CLAW leaves that prize alone (it just failed on it)
+    this.count = 0; // prizes won, for "every 10th"
+    this.acc = 0;
     this.ended = false;
-    this.deadEma = 0.5; // recent share of spins that won nothing
+    this.ema = 0; this.emaBag = 0; this.emaT = 0;
     this.stats = blankStats();
     this.events = [];
     this.recalc();
+    this.fill(this.startPile(0));
   }
 
-  // ------------------------------------------------------------ bonuses
+  // ---------------------------------------------------------------- collection and bonuses
   level(id) { return lootLevel(this.loot[id] || 0); }
   owned(id) { return (this.loot[id] || 0) > 0; }
-  // Different regular (not MYTHIC) loot owned from crate `t`.
-  distinct(t) { return CRATES[t].loot.reduce((n, l) => n + (l.rarity !== 'M' && this.owned(l.id) ? 1 : 0), 0); }
-  distinctAll() { return CRATES.reduce((n, _, t) => n + this.distinct(t), 0); }
-  // 'full' | 'set' | null
-  setOf(t) {
-    const n = this.distinct(t);
-    return n >= REGULAR_PER_CRATE ? 'full' : n >= RULES.setSmall ? 'set' : null;
-  }
+  distinct() { return PRIZES.reduce((n, p) => n + (p.rarity !== 'M' && this.owned(p.id) ? 1 : 0), 0); }
+  distinctAll() { return PRIZES.reduce((n, p) => n + (this.owned(p.id) ? 1 : 0), 0); }
+  // Regular (not mythic) prizes owned of one machine.
+  setOf(ix) { return MACHINES[ix].prizes.reduce((n, p) => n + (p.rarity !== 'M' && this.owned(p.id) ? 1 : 0), 0); }
+  unlocked() { return this.up.machine + 1; }
 
-  // Adds up every loot effect. Call after loot or upgrades change.
   recalc() {
     const b = {
-      pay: 0, sym: {}, wild: 0, fire: 0, speed: 0, pot: 0, luck: 0, discount: 1, twin: 0, offline: 0,
-      fuse: 0, heat: 0, meltx: 1, seventh: 0, refund: false, wildFactor: 1, mega: 1, sets: 1,
+      pay: 0, own: MACHINES.map(() => 0), grip: 0, speed: 0, luck: 0, discount: 0, fever: 0, offline: 0, twin: 0, wide: 0,
+      magnet: 0, tenth: 1, refund: 0, feverx: 0, mega: 1, sets: 1,
     };
-    for (const l of LOOT) {
-      const lv = this.level(l.id);
+    for (const p of PRIZES) {
+      const lv = this.level(p.id);
       if (!lv) continue;
-      switch (l.kind) {
-        case 'sym': b.sym[l.sym] = (b.sym[l.sym] || 0) + l.v * lv; break;
-        case 'discount': b.discount *= (1 - l.v / 100) ** lv; break;
-        case 'meltx': b.meltx *= l.v + lv - 1; break;
-        case 'seventh': b.seventh = l.v + lv - 1; break;
-        case 'refund': b.refund = true; break;
-        case 'wild2': b.wildFactor = 2; break;
-        case 'mega': b.mega *= l.v + lv - 1; break;
-        default: b[l.kind] += l.v * lv;
-      }
+      if (p.kind === 'own') b.own[p.tier] += p.v * lv;
+      else if (p.kind === 'magnet') b.magnet += p.v + lv / 20;
+      else if (p.kind === 'tenth') b.tenth = (b.tenth > 1 ? b.tenth : 0) + p.v + lv - 1;
+      else if (p.kind === 'refund') b.refund += p.v + 2 * (lv - 1);
+      else if (p.kind === 'feverx') b.feverx += p.v + lv - 1;
+      else if (p.kind === 'mega') b.mega *= p.v + lv - 1;
+      else b[p.kind] += p.v * lv;
     }
-    b.discount = Math.max(0.25, b.discount);
-    b.twin = Math.min(60, b.twin);
-    for (let t = 0; t < CRATES.length; t++) {
-      const s = this.setOf(t);
-      if (s === 'full') b.sets *= RULES.setFullMult;
-      else if (s === 'set') b.sets *= RULES.setSmallMult;
+    b.discount = Math.min(60, b.discount);
+    b.twin = Math.min(75, b.twin);
+    b.refund = Math.min(50, b.refund);
+    b.magnet = Math.min(0.9, b.magnet);
+    for (let i = 0; i < MACHINES.length; i++) {
+      const n = this.setOf(i);
+      if (n >= REGULAR_PER_MACHINE) b.sets *= RULES.fullMult;
+      else if (n >= RULES.setNeed) b.sets *= RULES.setMult;
     }
     this.b = b;
-    this.symMult = Object.fromEntries(SYMBOLS.map((s) => [s.id, 1 + (b.sym[s.id] || 0) / 100]));
-    this.wildW = (WILD.w + this.up.wild * UPGRADE_BY_ID.wild.per) * (1 + b.wild / 100);
-    this.fireW = this.stage.fire * (1 + this.up.fire * UPGRADE_BY_ID.fire.per) * (1 + b.fire / 100);
-    this._ev = null;
   }
 
-  get stage() { return STAGES[this.up.stage]; }
-  get cols() { return this.stage.cols; }
-  get rows() { return this.stage.rows; }
-  // Everything that multiplies every payout.
-  payMult() {
-    return UPGRADE_BY_ID.juice.per ** this.up.juice * (1 + this.b.pay / 100) * this.b.sets * this.b.mega;
+  inFever() { return this.fever.left > 0; }
+  feverMult() { return RULES.feverMult + 0.5 * this.up.fever + this.b.feverx; }
+  feverTime() { return RULES.feverTime + 2 * this.up.fever; }
+  grip() { return RULES.grip * UPGRADE_BY_ID.grip.per ** this.up.grip * (1 + this.b.grip / 100) * (this.inFever() ? RULES.feverGrip : 1); }
+  speedMult() { return (1 + UPGRADE_BY_ID.speed.per * this.up.speed) * (1 + this.b.speed / 100) * (this.inFever() ? RULES.feverSpeed : 1); }
+  grabR() { return CLAW.grabR * (1 + UPGRADE_BY_ID.wide.per * this.up.wide) * (1 + this.b.wide / 100); }
+  swayDamp() { return CLAW.swayDamp * (1 + 1.2 * this.up.steady); }
+  swayGain() { return CLAW.swayGain * (1 - UPGRADE_BY_ID.steady.per * this.up.steady); }
+  // What a prize pays right now (before twin and every-10th luck).
+  payMult(tier) {
+    const b = this.b;
+    return UPGRADE_BY_ID.value.per ** this.up.value * (1 + (b.pay + b.own[tier]) / 100) * b.sets * b.mega * (this.inFever() ? this.feverMult() : 1);
   }
-  // What one way of `sym` in a run of `k` pays for a 1 coin bet.
-  payOf(sym, k) {
-    if (k < this.stage.minRun || k > this.cols) return 0;
-    return STAGE_PAY[this.up.stage][sym] * LEN_PAY[k] * this.symMult[sym] * this.payMult();
+  valueOf(p) { return prizeBase(p) * this.payMult(p.tier); }
+  // Can the claw hold this prize? ratio >= 1 holds for good at that centring (0 = edge of the claw, 1 = dead centre).
+  hold(p, c = 1) {
+    const force = this.grip() * (RULES.holdBase + (1 - RULES.holdBase) * clamp(c + this.b.magnet, 0, 1));
+    const need = prizeWeight(p);
+    return { force, need, ratio: force / need };
   }
-  // Average return of a normal spin for a 1 coin bet (no MELTDOWN, JACKPOT or loot rules).
-  ev() {
-    if (this._ev === null || this._evKey !== `${this.up.stage}|${this.up.juice}`) {
-      this._ev = rawEV(this.up.stage, this.wildW, this.fireW, this.b.wildFactor, this.symMult);
-      this._evKey = `${this.up.stage}|${this.up.juice}`;
-    }
-    return this._ev * this.payMult();
-  }
-  spinTime() {
-    const t = RULES.spinTime * (1 - UPGRADE_BY_ID.speed.per) ** this.up.speed / (1 + this.b.speed / 100);
-    return Math.max(RULES.minSpinTime, t);
-  }
-  meltSpins() { return RULES.meltSpins + this.up.fuse * UPGRADE_BY_ID.fuse.per + this.b.fuse; }
-  meltMult() { return (RULES.meltMult + this.up.heat * UPGRADE_BY_ID.heat.per + this.b.heat) * this.b.meltx; }
-  meltChance() { return fireChance(this.stage, this.wildW, this.fireW); }
-  potFeed() { return RULES.potFeed * (1 + this.up.pot * UPGRADE_BY_ID.pot.per + this.b.pot / 100); }
+  // 'solid' holds even off centre, 'tricky' needs a good grab, 'heavy' slips.
+  holdWord(p) { return this.hold(p, 0.55).ratio >= 1 ? 'solid' : this.hold(p, 0.95).ratio >= 1 ? 'tricky' : 'heavy'; }
 
-  // The bet the next spin uses: the chosen one, or the biggest the player can afford.
-  bet() {
-    if (this.melt.left > 0) return this.melt.bet;
-    let ix = Math.min(this.betIx, this.up.limit);
-    while (ix > 0 && BETS[ix] > this.coins) ix--;
-    return BETS[ix];
-  }
-  setBet(ix) {
-    this.betIx = Math.max(0, Math.min(this.up.limit, ix));
-    return this.betIx;
-  }
-
-  // Average coins per second with the lever always moving (used for the top bar and offline pay).
-  profitPerSec() {
-    const bet = this.melt.left > 0 ? BETS[Math.min(this.betIx, this.up.limit)] : this.bet();
-    const pm = this.meltChance();
-    const melts = Math.min(60, this.meltSpins() / Math.max(0.2, 1 - RULES.meltRetrigger * pm)) * pm; // free spins per paid spin
-    const seventh = this.b.seventh ? (6 + this.b.seventh) / 7 : 1;
-    const win = this.ev() * seventh * (1 + melts * this.meltMult()) + this.potFeed() * this.payMult() * (1 + melts);
-    const cost = this.b.refund ? 1 - this.deadEma : 1;
-    return (bet * (win - cost)) / ((1 + melts) * (this.spinTime() + RULES.autoGap));
-  }
-
-  // ------------------------------------------------------------ spinning
-  canSpin() { return !this.spin; }
-
-  rollGrid() {
-    const grid = [];
-    const { cols, rows } = this;
-    for (let c = 0; c < cols; c++) {
-      const col = [];
-      const wildW = c === 0 ? 0 : this.wildW;
-      const total = SYM_W + wildW + this.fireW;
-      for (let r = 0; r < rows; r++) {
-        let x = this.rng.next() * total;
-        let id = null;
-        if (x < this.fireW) id = FIRE.id;
-        else {
-          x -= this.fireW;
-          if (x < wildW) id = WILD.id;
-          else {
-            x -= wildW;
-            for (const s of SYMBOLS) { if (x < s.w) { id = s.id; break; } x -= s.w; }
-            if (!id) id = SYMBOLS[0].id;
-          }
-        }
-        col.push(id);
-      }
-      grid.push(col);
-    }
-    return grid;
-  }
-
-  // The wins on a grid for `bet` (no MELTDOWN multiplier): [{ sym, run, ways, pay, cells:[[col,row]] }]
-  evaluate(grid, bet) {
-    const wins = [];
-    const wf = this.b.wildFactor;
-    for (const s of SYMBOLS) {
-      let ways = grid[0].filter((x) => x === s.id).length;
-      if (!ways) continue;
-      let run = 1;
-      for (let c = 1; c < grid.length; c++) {
-        let n = 0;
-        for (const x of grid[c]) n += x === s.id ? 1 : x === WILD.id ? wf : 0;
-        if (!n) break;
-        ways *= n;
-        run++;
-      }
-      if (run < this.stage.minRun) continue;
-      const cells = [];
-      for (let c = 0; c < run; c++) grid[c].forEach((x, r) => { if (x === s.id || x === WILD.id) cells.push([c, r]); });
-      wins.push({ sym: s.id, run, ways, pay: bet * this.payOf(s.id, run) * ways, cells });
-    }
-    return wins;
-  }
-
-  // Starts a spin. Returns false while one is in the air.
-  pull() {
-    if (this.spin) return false;
-    const free = this.melt.left > 0;
-    const bet = this.bet();
-    const cost = free || this.coins < bet ? 0 : bet; // out of coins: the house spots the smallest bet
-    this.coins -= cost;
-    this.stats.wagered += cost;
-    this.spins++;
-    if (free) this.melt.left--;
-    const grid = this.rollGrid();
-    const wins = this.evaluate(grid, bet);
-    let total = wins.reduce((a, w) => a + w.pay, 0);
-    const base = total;
-    const meltMult = free ? this.melt.mult : 1;
-    total *= meltMult;
-    let lucky = 0;
-    if (this.b.seventh && this.spins % 7 === 0 && total > 0) { lucky = this.b.seventh; total *= lucky; }
-    let fires = 0;
-    for (const col of grid) for (const x of col) if (x === FIRE.id) fires++;
-    const avg = bet * this.ev();
-    const ratio = avg > 0 ? base / avg : 0;
-    let tier = total > 0 ? 'win' : 'none';
-    for (const t of RULES.winTiers) if (ratio >= t.at) { tier = t.id; break; }
-    const result = { wins, total, fires, tier, lucky, meltMult, jackpot: 0, hitSeven: wins.some((w) => w.sym === 'seven') };
-    this.spin = { grid, bet, cost, free, t: 0, dur: this.spinTime(), result };
-    this.events.push({ type: 'spin_start', grid, bet, cost, free, dur: this.spin.dur, meltLeft: this.melt.left });
-    return true;
-  }
-
-  finishSpin() {
-    const { grid, bet, cost, free, result } = this.spin;
-    this.spin = null;
-    this.gap = RULES.autoGap;
-    this.pot += bet * this.potFeed() * this.payMult();
-    if (result.hitSeven) {
-      result.jackpot = this.pot;
-      result.total += this.pot;
-      this.stats.jackpots++;
-      this.stats.biggestJackpot = Math.max(this.stats.biggestJackpot, this.pot);
-      this.pot = RULES.potSeed * bet * this.payMult();
-    }
-    const dead = result.total <= 0;
-    this.deadEma += ((dead ? 1 : 0) - this.deadEma) * 0.02;
-    let refund = 0;
-    if (dead && this.b.refund && cost > 0) { refund = cost; this.coins += cost; }
-    if (!dead) {
-      this.coins += result.total;
-      this.lifetime += result.total;
-      this.stats.wins++;
-      if (result.total > this.stats.biggestWin) this.stats.biggestWin = result.total;
-      const x = result.total / bet;
-      if (x > this.stats.biggestX) this.stats.biggestX = x;
-      if (this.stats.tiers[result.tier] !== undefined) this.stats.tiers[result.tier]++;
-    }
-    if (free) this.melt.total += result.total;
-    this.events.push({
-      type: 'spin_end', grid, bet, cost, free, refund, wins: result.wins, total: result.total, tier: result.tier,
-      fires: result.fires, jackpot: result.jackpot, lucky: result.lucky, meltMult: result.meltMult,
-    });
-    if (result.fires >= RULES.fireNeed) {
-      const extra = RULES.meltExtraPerFire * (result.fires - RULES.fireNeed);
-      if (free || this.melt.left > 0) {
-        const add = RULES.meltRetrigger + extra;
-        this.melt.left += add;
-        this.events.push({ type: 'melt_more', add, left: this.melt.left });
-      } else {
-        this.melt = { left: this.meltSpins() + extra, mult: this.meltMult(), bet, total: 0 };
-        this.stats.meltdowns++;
-        this.events.push({ type: 'melt_start', spins: this.melt.left, mult: this.melt.mult, fires: result.fires });
-      }
-    }
-    if (free && this.melt.left <= 0) {
-      this.stats.bestMeltdown = Math.max(this.stats.bestMeltdown, this.melt.total);
-      this.events.push({ type: 'melt_end', total: this.melt.total });
-      this.melt = { left: 0, mult: 1, bet: 0, total: 0 };
-    }
-  }
-
-  wantsAuto() { return this.melt.left > 0 || (this.autoOn && this.up.auto > 0); }
-  toggleAuto(on = !this.autoOn) {
-    if (!this.up.auto) return false;
-    this.autoOn = !!on;
-    return this.autoOn;
-  }
-
-  // Moves time forward. Spins end, and automatic spins start, inside.
-  step(dt) {
-    this.time += dt;
-    let left = dt;
-    for (let guard = 0; left > 0 && guard < 200000; guard++) {
-      if (this.spin) {
-        const need = this.spin.dur - this.spin.t;
-        if (left < need) { this.spin.t += left; left = 0; } else { left -= need; this.finishSpin(); }
-      } else if (this.wantsAuto()) {
-        if (this.gap > left) { this.gap -= left; left = 0; } else { left -= this.gap; this.gap = 0; this.pull(); }
-      } else left = 0;
-    }
-  }
-
-  // ------------------------------------------------------------ upgrades
-  upgradeCost(id) {
-    const u = UPGRADE_BY_ID[id];
-    const lv = this.up[id];
-    if (lv >= u.max) return Infinity;
-    if (id === 'limit') return Math.ceil(LIMIT_COST.base * BETS[lv + 1] ** LIMIT_COST.power);
-    if (id === 'stage') return STAGES[lv + 1].cost;
-    return Math.ceil(u.base * u.growth ** lv);
-  }
-  canBuy(id) { return this.coins >= this.upgradeCost(id); }
-  buyUpgrade(id) {
-    const cost = this.upgradeCost(id);
-    if (!(this.coins >= cost)) return false;
-    this.coins -= cost;
-    this.stats.spentUpgrades += cost;
-    const wasMax = this.betIx >= this.up.limit;
-    this.up[id]++;
-    if (id === 'limit' && wasMax) this.betIx = this.up.limit;
-    if (id === 'auto') this.autoOn = true;
-    this.recalc();
-    this.events.push({ type: 'upgrade', id, level: this.up[id] });
-    if (id === 'stage' && this.melt.left > 0) this.melt.left = Math.max(1, this.melt.left); // a meltdown carries over
-    if (id === 'stage') this.events.push({ type: 'stage', stage: this.up.stage });
-    return true;
-  }
-
-  // ------------------------------------------------------------ crates
-  crateUnlocked(t) { return t === 0 || this.distinct(t - 1) >= RULES.unlockNeed; }
-  // Price of crate number `k` (from 0) of kind `t`, before discounts.
-  crateBase(t, k) {
-    const c = CRATES[t];
-    const steep = Math.min(k, RULES.steepCrates);
-    return c.base * c.growth ** steep * RULES.slowGrowth ** (k - steep);
-  }
-  // Price of the next `n` crates of kind `t`.
-  cratePrice(t, n = 1) {
-    const from = this.crates[CRATES[t].id].bought;
-    let sum = 0;
-    for (let k = from; k < from + n; k++) sum += this.crateBase(t, k);
-    return Math.ceil(sum * this.b.discount);
-  }
-  bulkSizes() { return RULES.bulk.slice(0, 1 + this.up.bulk); }
-  luckPoints() { return this.up.luck * UPGRADE_BY_ID.luck.per + this.b.luck / 5; }
-  // The chance of each rarity from ONE crate (pity not counted): { C, U, R, E, L, M }
-  chances() {
+  // ---------------------------------------------------------------- stock
+  luckPoints() { return UPGRADE_BY_ID.luck.per * this.up.luck + this.b.luck; }
+  // The chance of each rarity for one prize: `kind` is 'crate' or 'free'. No pity folded in.
+  chances(kind = 'crate') {
     const pts = this.luckPoints();
+    const key = kind === 'crate' ? 'chance' : 'free';
     const out = {};
-    let rest = 1;
-    for (const r of RARITIES) {
-      if (r.id === 'C') continue;
-      out[r.id] = r.chance * (1 + LUCK_WEIGHT[r.id] * pts);
-      rest -= out[r.id];
-    }
-    if (rest < 0.1) { // commons never vanish: squeeze the others
-      const k = 0.9 / (1 - rest);
-      for (const id of Object.keys(out)) out[id] *= k;
-      rest = 0.1;
-    }
-    out.C = rest;
+    let rare = 0;
+    for (const r of RARITIES) if (r.id !== 'C') { out[r.id] = r[key] * (1 + LUCK_WEIGHT[r.id] * pts); rare += out[r.id]; }
+    if (rare > 0.9) { for (const id of Object.keys(out)) out[id] *= 0.9 / rare; rare = 0.9; }
+    out.C = 1 - rare;
     return out;
   }
 
-  // Buys and opens `n` crates of kind `t`. Returns the drops, or null when it cannot.
-  openCrates(t, n = 1) {
-    if (!this.crateUnlocked(t) || !this.bulkSizes().includes(n)) return null;
-    const price = this.cratePrice(t, n);
-    if (!(this.coins >= price)) return null;
-    this.coins -= price;
-    this.stats.spentCrates += price;
-    const crate = CRATES[t];
-    const st = this.crates[crate.id];
-    const ch = this.chances();
-    const setBefore = this.setOf(t);
-    const nextWasOpen = t + 1 < CRATES.length && this.crateUnlocked(t + 1);
+  roll(kind) {
+    const ch = this.chances(kind);
+    let rarity = 'C';
+    if (kind === 'crate' && this.crates.dryM + 1 >= RULES.mythicPity) rarity = 'M';
+    else if (kind === 'crate' && this.crates.dryL + 1 >= RULES.legendPity) rarity = 'L';
+    else {
+      let x = this.rng.next();
+      for (const id of ['M', 'L', 'E', 'R', 'U', 'C']) { if (x < ch[id]) { rarity = id; break; } x -= ch[id]; }
+    }
+    if (kind === 'crate') {
+      this.crates.dryM = rarity === 'M' ? 0 : this.crates.dryM + 1;
+      this.crates.dryL = rarity === 'L' || rarity === 'M' ? 0 : this.crates.dryL + 1;
+    }
+    return this.rng.pick(MACHINES[this.machine].prizes.filter((p) => p.rarity === rarity)).id;
+  }
+
+  startPile(ix) {
+    const m = MACHINES[ix];
+    const ids = [];
+    const commons = m.prizes.filter((p) => p.rarity === 'C');
+    const unc = m.prizes.filter((p) => p.rarity === 'U');
+    for (let i = 0; i < RULES.startPile; i++) ids.push((i % 4 === 3 ? unc[(i >> 2) % unc.length] : commons[i % commons.length]).id);
+    return ids;
+  }
+
+  // Empties the pit and puts these prizes in, already at rest (no events).
+  fill(ids) {
+    this.pit.clear();
+    this.queue.length = 0;
+    const h = BOX.hatch;
+    ids.forEach((id, i) => {
+      const p = PRIZE_BY_ID[id];
+      const col = i % 4; const row = Math.floor(i / 4) % 3; const layer = Math.floor(i / 12);
+      const x = -0.9 + col * 1.15 + (row % 2) * 0.3 + (this.rng.next() - 0.5) * 0.2;
+      const z = -1.9 + row * 1.2 + (this.rng.next() - 0.5) * 0.2;
+      this.pit.add(id, prizeR(p), prizeWeight(p), clamp(x, h.x0 - 0.6, 2.4), 0.6 + layer * 1.3 + (i % 3) * 0.1, clamp(z, -2, 1.9));
+    });
+    this.kin[0].on = false;
+    for (let i = 0; i < 240; i++) this.pit.step(RULES.dt);
+    this.kin[0].on = true;
+    this.pit.thuds.length = 0;
+    for (const b of this.pit.fallen.splice(0)) this.pit.add(b.id, b.r, b.m, 1 + this.rng.next(), 2, -1); // one rolled into the chute: back in
+  }
+
+  inside() { return this.pit.bodies.length + this.queue.length; }
+  trickleCap() { return RULES.trickleCap + this.up.restock; }
+  trickleEvery() { return RULES.trickleEvery * UPGRADE_BY_ID.restock.per ** this.up.restock; }
+
+  spawn(id, from) {
+    const p = PRIZE_BY_ID[id];
+    const h = BOX.hatch;
+    const x = h.x0 + this.rng.next() * (h.x1 - h.x0); const z = h.z0 + this.rng.next() * (h.z1 - h.z0);
+    const b = this.pit.add(id, prizeR(p), prizeWeight(p), x, h.y + this.rng.next() * 0.4, z, (this.rng.next() - 0.5) * 0.6, -1, (this.rng.next() - 0.5) * 0.6);
+    this.events.push({ type: 'spawn', uid: b.uid, id, from });
+    return b;
+  }
+
+  // ---------------------------------------------------------------- crates
+  crateBase(ix = this.machine) { return MACHINES[ix].crate; }
+  cratePrice(n = 1, ix = this.machine) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const k = this.crates.bought[ix] + i;
+      const growth = RULES.crateGrowth ** Math.min(k, RULES.steepCrates) * RULES.slowGrowth ** Math.max(0, k - RULES.steepCrates);
+      total += this.crateBase(ix) * growth * (1 - this.b.discount / 100);
+    }
+    return total;
+  }
+  bulkSizes() { return this.up.bulk ? [1, 3] : [1]; }
+  crateFits(n = 1) { return this.inside() + n * RULES.crateSize <= RULES.capacity; }
+  canCrate(n = 1) { return this.bulkSizes().includes(n) && this.crateFits(n) && this.coins >= this.cratePrice(n); }
+
+  buyCrate(n = 1) {
+    if (!this.canCrate(n)) return false;
+    let price = 0; let free = 0;
     const drops = [];
     for (let i = 0; i < n; i++) {
-      st.bought++;
-      st.dryL++;
-      st.dryM++;
-      let rar = 'C';
-      let pity = false;
-      if (st.dryM >= RULES.mythicPity) { rar = 'M'; pity = true; }
-      else if (st.dryL >= RULES.legendPity) { rar = 'L'; pity = true; }
-      else {
-        let x = this.rng.next();
-        for (const id of ['M', 'L', 'E', 'R', 'U']) { if (x < ch[id]) { rar = id; break; } x -= ch[id]; }
+      const one = this.cratePrice(1);
+      if (this.rng.next() * 100 < this.b.refund) free++; else price += one;
+      this.crates.bought[this.machine]++;
+      for (let k = 0; k < RULES.crateSize; k++) drops.push(this.roll('crate'));
+    }
+    this.coins -= price;
+    this.stats.spentCrates += price;
+    this.stats.crates += n;
+    drops.forEach((id, i) => this.queue.push({ id, at: this.time + 0.25 + i * 0.14, from: 'crate' }));
+    this.events.push({ type: 'crate', machine: this.machine, n, price, free, drops });
+    return true;
+  }
+
+  // ---------------------------------------------------------------- upgrades and machines
+  upgradeCost(id) {
+    const u = UPGRADE_BY_ID[id];
+    if (id === 'machine') return this.up.machine + 1 < MACHINES.length ? MACHINES[this.up.machine + 1].cost : Infinity;
+    return u.base * u.growth ** this.up[id];
+  }
+  // IRON GRIP level that holds the common prizes of machine `ix` without a perfect grab (the next machine asks for it).
+  gripNeeded(ix) {
+    const need = MACHINES[ix].weight / (RULES.grip * (1 + this.b.grip / 100) * (RULES.holdBase + (1 - RULES.holdBase) * 0.55));
+    return Math.max(0, Math.ceil(Math.log(need) / Math.log(UPGRADE_BY_ID.grip.per) - 1e-9));
+  }
+  // Why an upgrade cannot be bought: 'max', 'set' (the next machine needs a set of this one), 'grip' (and a claw
+  // that can hold its prizes), 'coins', or '' when it can.
+  blocked(id) {
+    const u = UPGRADE_BY_ID[id];
+    if (this.up[id] >= u.max) return 'max';
+    if (id === 'machine' && this.setOf(this.up.machine) < RULES.setNeed) return 'set';
+    if (id === 'machine' && this.up.grip < this.gripNeeded(this.up.machine + 1)) return 'grip';
+    return this.coins >= this.upgradeCost(id) ? '' : 'coins';
+  }
+  canBuy(id) { return this.blocked(id) === ''; }
+  buyUpgrade(id) {
+    if (!this.canBuy(id)) return false;
+    const cost = this.upgradeCost(id);
+    this.coins -= cost;
+    this.stats.spentUpgrades += cost;
+    this.up[id]++;
+    if (id === 'auto' && this.up.auto === 1) this.autoOn = true;
+    this.events.push({ type: 'upgrade', id, level: this.up[id] });
+    if (id === 'machine') { this.events.push({ type: 'unlock', ix: this.up.machine }); this.setMachine(this.up.machine, true); }
+    return true;
+  }
+
+  // Walk over to another machine. Only when the claw is at rest (or `force`: a new machine opens).
+  canSwitch(ix) { return ix !== this.machine && ix >= 0 && ix < this.unlocked() && this.claw.phase === 'ready' && !this.claw.held; }
+  setMachine(ix, force = false) {
+    if (!force && !this.canSwitch(ix)) return false;
+    if (ix === this.machine) return false;
+    this.piles[this.machine] = [...this.pit.bodies.map((b) => b.id), ...this.queue.map((q) => q.id)];
+    this.machine = ix;
+    const c = this.claw;
+    Object.assign(c, { x: BOX.home.x, z: BOX.home.z, vx: 0, vz: 0, y: BOX.top, sx: 0, sz: 0, svx: 0, svz: 0, open: 1, phase: 'ready', t: 0, held: null, tx: null, tz: null, dropAt: false });
+    this.fill(this.piles[ix] || this.startPile(ix));
+    this.piles[ix] = null;
+    this.think = 0;
+    this.events.push({ type: 'machine', ix });
+    return true;
+  }
+
+  toggleAuto() { if (!this.up.auto) return false; this.autoOn = !this.autoOn; return true; }
+
+  // ---------------------------------------------------------------- the claw
+  // The head hangs under the rail and swings a little.
+  headX() { return this.claw.x + this.claw.sx; }
+  headZ() { return this.claw.z + this.claw.sz; }
+  canDrop() {
+    const c = this.claw;
+    return c.phase === 'ready' && !overChute(this.headX(), this.headZ(), NO_DROP);
+  }
+  // Send the claw over a spot; with `drop` it goes down when it gets there (`calm`: once it stopped swinging).
+  aimAt(x, z, drop = false, calm = false) {
+    const c = this.claw;
+    if (c.phase !== 'ready') return false;
+    this.aimUid = 0;
+    c.tx = clamp(x, -RAIL.x, RAIL.x); c.tz = clamp(z, -RAIL.z, RAIL.z);
+    if (drop && overChute(c.tx, c.tz, NO_DROP + 0.05)) drop = false;
+    c.dropAt = drop; c.calmDrop = calm;
+    return true;
+  }
+  // The stick. Any push cancels a spot the claw was sent to.
+  steer(x, z) {
+    this.input.x = clamp(x, -1, 1); this.input.z = clamp(z, -1, 1);
+    if (x || z) { this.idle = 0; this.aimUid = 0; this.claw.tx = null; this.claw.dropAt = false; }
+  }
+  drop() {
+    if (!this.canDrop()) return false;
+    const c = this.claw;
+    c.phase = 'down'; c.tx = null; c.dropAt = false; c.t = 0;
+    this.stats.drops++;
+    this.events.push({ type: 'drop', x: this.headX(), z: this.headZ() });
+    return true;
+  }
+
+  // The prize the claw would come down on from where it hangs now (or null).
+  under(x = this.headX(), z = this.headZ()) {
+    let best = null; let top = -1;
+    for (const b of this.pit.bodies) {
+      const h = Math.hypot(b.x - x, b.z - z);
+      if (h > this.grabR()) continue;
+      const y = b.y + b.r - h * 0.5;
+      if (y > top) { top = y; best = b; }
+    }
+    return best;
+  }
+
+  // Prizes nothing sits on, that the claw can reach and is allowed to go down on.
+  exposed() {
+    const out = [];
+    const bodies = this.pit.bodies;
+    for (const a of bodies) {
+      if (Math.abs(a.x) > RAIL.x + 0.2 || Math.abs(a.z) > RAIL.z + 0.2 || overChute(a.x, a.z, NO_DROP + 0.05)) continue;
+      if (a.vx * a.vx + a.vy * a.vy + a.vz * a.vz > 0.6 || a.y > BOX.top - 1 || this.missed[a.uid] > this.time) continue;
+      let covered = false;
+      for (const b of bodies) {
+        if (b === a || b.y < a.y + 0.2) continue;
+        if (Math.hypot(b.x - a.x, b.z - a.z) < 0.7 * (a.r + b.r)) { covered = true; break; }
       }
-      if (rar === 'M') st.dryM = 0;
-      if (rar === 'L') st.dryL = 0;
-      const pool = crate.loot.filter((l) => l.rarity === rar);
-      const item = pool[Math.floor(this.rng.next() * pool.length)];
-      const before = this.loot[item.id] || 0;
-      const twin = this.rng.next() * 100 < this.b.twin;
-      this.loot[item.id] = before + (twin ? 2 : 1);
-      const levelBefore = lootLevel(before);
-      const level = this.level(item.id);
-      this.stats.crates[crate.id]++;
-      this.stats.rarity[rar]++;
-      const chance = ch[rar] / pool.length;
-      if (!pity && (!this.stats.luckiest || chance < this.stats.luckiest.chance)) this.stats.luckiest = { id: item.id, chance };
-      drops.push({ id: item.id, rarity: rar, isNew: before === 0, twin, level, levelUp: level > levelBefore && before > 0, pity });
+      if (!covered) out.push(a);
     }
-    this.recalc();
-    this.events.push({ type: 'crate', tier: t, crate: crate.id, n, price, drops });
-    const setAfter = this.setOf(t);
-    if (setAfter !== setBefore) this.events.push({ type: 'set', tier: t, crate: crate.id, kind: setAfter });
-    if (t + 1 < CRATES.length && !nextWasOpen && this.crateUnlocked(t + 1)) this.events.push({ type: 'crate_unlock', tier: t + 1, crate: CRATES[t + 1].id });
-    if (!this.ended && this.distinctAll() >= TOTAL_REGULAR) {
-      this.ended = true;
-      this.endedAt = this.time;
-      this.events.push({ type: 'ending', time: this.time, spins: this.spins });
-    }
-    return drops;
+    return out;
   }
 
-  // ------------------------------------------------------------ away and saving
-  // Pays for `seconds` away (needs AUTO SPIN). Returns { coins, seconds } or null.
+  // How many prizes in reach the claw can hold without a perfect grab.
+  holdable() { return this.exposed().reduce((n, b) => n + (this.hold(PRIZE_BY_ID[b.id], 0.55).ratio >= 1 ? 1 : 0), 0); }
+
+  // The prize worth going for: what it pays, whether the claw can hold it, how far it is. New loot counts triple.
+  pickTarget() {
+    let best = null; let score = 0;
+    for (const b of this.exposed()) {
+      const p = PRIZE_BY_ID[b.id];
+      const ratio = this.hold(p, 0.8).ratio;
+      const chance = ratio >= 1 ? 1 : ratio ** 5 * 0.5;
+      const far = Math.hypot(b.x - this.claw.x, b.z - this.claw.z) + Math.hypot(b.x - BOX.home.x, b.z - BOX.home.z);
+      const s = prizeBase(p) * (this.owned(p.id) ? 1 : 3) * chance / (3 + far / (CLAW.speed * this.speedMult()));
+      if (s > score) { score = s; best = b; }
+    }
+    return best;
+  }
+
+  stepClaw(dt) {
+    const c = this.claw;
+    const sp = this.speedMult();
+    const vmax = CLAW.speed * sp; const acc = CLAW.accel * sp;
+    // where the rail wants to go
+    let wx = 0; let wz = 0;
+    if (c.phase === 'ready') {
+      if (this.input.x || this.input.z) { wx = this.input.x * vmax; wz = this.input.z * vmax; }
+      else if (c.tx !== null) [wx, wz] = this.toward(c.tx, c.tz, vmax, acc);
+    } else if (c.phase === 'back') [wx, wz] = this.toward(BOX.home.x, BOX.home.z, vmax, acc);
+    const ovx = c.vx; const ovz = c.vz;
+    const dvx = wx - c.vx; const dvz = wz - c.vz;
+    const dv = Math.hypot(dvx, dvz);
+    const lim = acc * dt;
+    if (dv <= lim) { c.vx = wx; c.vz = wz; } else { c.vx += dvx / dv * lim; c.vz += dvz / dv * lim; }
+    c.x += c.vx * dt; c.z += c.vz * dt;
+    if (c.x < -RAIL.x) { c.x = -RAIL.x; c.vx = 0; } else if (c.x > RAIL.x) { c.x = RAIL.x; c.vx = 0; }
+    if (c.z < -RAIL.z) { c.z = -RAIL.z; c.vz = 0; } else if (c.z > RAIL.z) { c.z = RAIL.z; c.vz = 0; }
+    // the swing of the head: a damped pendulum kicked by the rail speeding up and braking
+    const w = CLAW.swayFreq; const damp = this.swayDamp(); const gain = this.swayGain();
+    c.svx += (-w * w * c.sx - 2 * damp * w * c.svx) * dt - gain * (c.vx - ovx);
+    c.svz += (-w * w * c.sz - 2 * damp * w * c.svz) * dt - gain * (c.vz - ovz);
+    c.sx += c.svx * dt; c.sz += c.svz * dt;
+    const hx = this.headX(); const hz = this.headZ();
+    const winch = CLAW.winch * sp;
+
+    if (c.phase === 'ready') {
+      if (c.tx !== null && !this.input.x && !this.input.z && Math.hypot(c.tx - c.x, c.tz - c.z) < 0.02 && Math.hypot(c.vx, c.vz) < 0.05) {
+        const calm = !c.calmDrop || Math.hypot(c.sx, c.sz) < CLAW.settle;
+        if (c.dropAt && calm) this.drop(); else if (!c.dropAt) c.tx = null;
+      }
+    } else if (c.phase === 'down') {
+      let stop = CLAW.minY;
+      for (const b of this.pit.bodies) {
+        if (b.y > c.y) continue;
+        const h = Math.hypot(b.x - hx, b.z - hz); const rr = CLAW.headR + b.r;
+        if (h < 0.8 * rr) stop = Math.max(stop, b.y + Math.sqrt(rr * rr - h * h) - 0.07);
+      }
+      if (overChute(hx, hz, 0.3)) stop = Math.max(stop, BOX.chute.wall + CLAW.headR + 0.5);
+      c.y -= winch * dt;
+      if (c.y <= stop) { c.y = stop; c.phase = 'close'; c.t = 0; this.events.push({ type: 'land', y: c.y }); }
+    } else if (c.phase === 'close') {
+      c.t += dt * sp;
+      c.open = Math.max(0, 1 - c.t / CLAW.closeTime);
+      if (c.t >= CLAW.closeTime) { this.grab(); c.phase = 'up'; }
+    } else if (c.phase === 'up') {
+      c.y = Math.min(BOX.top, c.y + winch * dt);
+      if (c.y >= BOX.top) c.phase = 'back';
+    } else if (c.phase === 'back') {
+      if (Math.hypot(BOX.home.x - c.x, BOX.home.z - c.z) < 0.03 && Math.hypot(c.vx, c.vz) < 0.05) {
+        c.x = BOX.home.x; c.z = BOX.home.z; c.vx = c.vz = 0; c.phase = 'release'; c.t = 0;
+        if (c.held) { this.letGo(); this.events.push({ type: 'release' }); }
+      }
+    } else if (c.phase === 'release') {
+      c.t += dt * sp;
+      c.open = Math.min(1, c.t / CLAW.openTime);
+      if (c.t >= CLAW.openTime + 0.1) { c.phase = 'ready'; c.open = 1; this.think = 0; }
+    }
+
+    // a prize in the claw: it hangs under the head, and slides out if it is too heavy
+    const b = c.held;
+    if (b) {
+      b.px = b.x; b.py = b.y; b.pz = b.z;
+      const ty = c.y - CLAW.headR * 0.55 - b.r;
+      b.x += (this.headX() - b.x) * 0.45; b.y += (ty - b.y) * 0.45; b.z += (this.headZ() - b.z) * 0.45;
+      const p = PRIZE_BY_ID[b.id];
+      const force = this.grip() * (RULES.holdBase + (1 - RULES.holdBase) * c.c);
+      const need = prizeWeight(p) * (1 + RULES.swayStress * Math.min(1, Math.hypot(c.sx, c.sz) / 0.5));
+      if (need > force) {
+        c.slip += dt * Math.min(6, (need / force - 1) * RULES.slipRate + RULES.slipFloor);
+        if (c.slip >= c.slipAt) {
+          const uid = b.uid;
+          this.letGo(); this.stats.slips++;
+          if (this.aimUid === uid) this.missed[uid] = this.time + 10;
+          this.events.push({ type: 'slip', uid, id: b.id });
+        }
+      }
+    }
+    this.placeKin();
+  }
+
+  toward(tx, tz, vmax, acc) {
+    const dx = tx - this.claw.x; const dz = tz - this.claw.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1e-4) return [0, 0];
+    const v = Math.min(vmax, Math.sqrt(2 * acc * d) * 0.9, d / RULES.dt);
+    return [dx / d * v, dz / d * v];
+  }
+
+  // The claw has closed: take the prize nearest its axis, if one is in reach.
+  grab() {
+    const c = this.claw;
+    const hx = this.headX(); const hz = this.headZ();
+    const reach = this.grabR();
+    let best = null; let bh = reach;
+    for (const b of this.pit.bodies) {
+      const dy = c.y - b.y;
+      if (dy < 0.1 || dy > CLAW.headR + b.r + 0.4) continue;
+      const h = Math.hypot(b.x - hx, b.z - hz);
+      if (h < bh) { bh = h; best = b; }
+    }
+    if (!best) {
+      this.stats.misses++; c.shut = CLAW.shut;
+      if (this.aimUid) this.missed[this.aimUid] = this.time + 20;
+      this.events.push({ type: 'miss' });
+      return;
+    }
+    const p = PRIZE_BY_ID[best.id];
+    c.held = best; best.held = true; best.asleep = false; best.calm = 0;
+    c.c = clamp(1 - bh / reach + this.b.magnet, 0, 1);
+    c.slip = 0; c.slipAt = 0.85 + this.rng.next() * 0.3;
+    // the prongs close until they touch the prize
+    c.shut = clamp(Math.asin(Math.min(1, (best.r + CLAW.prongR) / CLAW.prongLen)) * 0.92, CLAW.shut, CLAW.open);
+    this.pit.wakeNear(best.x, best.y, best.z, best.r + 1.2);
+    this.stats.grabs++;
+    this.events.push({ type: 'grab', uid: best.uid, id: best.id, c: c.c, hold: this.grip() * (RULES.holdBase + (1 - RULES.holdBase) * c.c) / prizeWeight(p) });
+  }
+
+  letGo() {
+    const c = this.claw;
+    const b = c.held;
+    if (!b) return;
+    b.held = false; b.vx = c.vx + c.svx; b.vz = c.vz + c.svz; b.vy = Math.min(0, b.vy);
+    c.held = null;
+  }
+
+  // Where the head and the prongs are, for the physics and the scene.
+  placeKin() {
+    const c = this.claw;
+    const hx = this.headX(); const hz = this.headZ();
+    const head = this.kin[0];
+    head.x = hx; head.y = c.y; head.z = hz;
+    const ang = c.shut + (CLAW.open - c.shut) * c.open;
+    const solid = c.phase === 'down'; // the prongs only shove prizes on the way down
+    for (let i = 0; i < CLAW.prongs; i++) {
+      const a = (i / CLAW.prongs) * Math.PI * 2 + Math.PI / 6;
+      for (let k = 0; k < 2; k++) {
+        const s = this.kin[1 + i * 2 + k];
+        const l = CLAW.prongLen * (k ? 1 : 0.55);
+        s.x = hx + Math.cos(a) * Math.sin(ang) * l; s.z = hz + Math.sin(a) * Math.sin(ang) * l; s.y = c.y - Math.cos(ang) * l;
+        s.on = solid;
+      }
+    }
+  }
+  prongAngle() { return this.claw.shut + (CLAW.open - this.claw.shut) * this.claw.open; }
+
+  // ---------------------------------------------------------------- winning
+  win(body, lucky) {
+    const p = PRIZE_BY_ID[body.id];
+    const before = this.level(p.id);
+    const isNew = !this.owned(p.id);
+    const twin = this.rng.next() * 100 < this.b.twin;
+    this.count++;
+    const tenth = this.b.tenth > 1 && this.count % 10 === 0;
+    const value = this.valueOf(p) * (twin ? 2 : 1) * (tenth ? this.b.tenth : 1);
+    const setBefore = this.setOf(p.tier);
+    this.loot[p.id] = (this.loot[p.id] || 0) + 1;
+    this.coins += value; this.lifetime += value; this.emaBag += value;
+    if (this.inFever()) this.fever.total += value;
+    const st = this.stats;
+    st.won++; st.rarity[p.rarity]++; st.machines[p.machine]++;
+    if (lucky) st.lucky++;
+    if (value > st.biggest) { st.biggest = value; st.biggestId = p.id; }
+    const level = this.level(p.id);
+    if (level !== before) this.recalc();
+    this.events.push({ type: 'won', id: p.id, rarity: p.rarity, value, isNew, level, levelUp: level > before && !isNew, lucky, twin, tenth, x: body.x, z: body.z });
+    const setNow = this.setOf(p.tier);
+    if (setNow !== setBefore) {
+      if (setNow === RULES.setNeed) this.events.push({ type: 'set', machine: p.tier, kind: 'set' });
+      if (setNow === REGULAR_PER_MACHINE) this.events.push({ type: 'set', machine: p.tier, kind: 'full' });
+    }
+    if (!this.inFever()) {
+      this.fever.pts += RULES.feverPts[p.rarity] * (1 + this.b.fever / 100);
+      if (this.fever.pts >= RULES.feverNeed) this.startFever();
+    }
+    if (!this.ended && this.distinct() >= TOTAL_REGULAR) { this.ended = true; this.events.push({ type: 'ending' }); }
+  }
+
+  startFever() {
+    this.fever.pts = 0; this.fever.left = this.feverTime(); this.fever.total = 0;
+    this.stats.fevers++;
+    this.events.push({ type: 'fever_start', time: this.fever.left, mult: this.feverMult() });
+    const room = Math.min(RULES.feverRain, RULES.capacity - this.inside());
+    for (let i = 0; i < room; i++) this.queue.push({ id: this.roll('free'), at: this.time + 0.3 + i * 0.2, from: 'fever' });
+  }
+
+  // ---------------------------------------------------------------- time
+  step(dt) {
+    this.acc += dt;
+    let guard = 0;
+    while (this.acc >= RULES.dt - 1e-9 && guard++ < 600) { this.acc -= RULES.dt; this.tick(RULES.dt); }
+  }
+
+  tick(dt) {
+    this.time += dt;
+    this.idle += dt;
+    const c = this.claw;
+    // AUTO CLAW: when the player leaves the stick alone, it picks a prize and goes for it
+    if (this.autoOn && this.up.auto && c.phase === 'ready' && c.tx === null && this.idle > 1.5 && !this.input.x && !this.input.z) {
+      this.think += dt;
+      if (this.think >= RULES.thinkTime / (0.6 + 0.4 * this.up.auto) / this.speedMult()) {
+        this.think = 0;
+        const t = this.pickTarget();
+        if (t) {
+          const err = RULES.autoAim[this.up.auto];
+          const a = this.rng.next() * Math.PI * 2; const r = err * Math.sqrt(this.rng.next());
+          this.aimAt(t.x + Math.cos(a) * r, t.z + Math.sin(a) * r, true, true);
+          this.aimUid = t.uid;
+        }
+      }
+    }
+    this.stepClaw(dt);
+    // prizes on their way in
+    for (let i = this.queue.length - 1; i >= 0; i--) if (this.queue[i].at <= this.time) { const q = this.queue.splice(i, 1)[0]; this.spawn(q.id, q.from); }
+    this.trickle -= dt;
+    if (this.trickle <= 0) {
+      this.trickle = this.trickleEvery();
+      if (this.inside() < this.trickleCap()) { this.queue.push({ id: this.roll('free'), at: this.time, from: 'free' }); this.stats.free++; }
+      else if (this.inside() < RULES.capacity + RULES.overflow && this.holdable() < RULES.trickleNeed) {
+        // everything in reach is too heavy for this claw: a light one comes in, whatever the count
+        const light = MACHINES[this.machine].prizes.filter((p) => p.rarity === 'C');
+        this.queue.push({ id: this.rng.pick(light).id, at: this.time, from: 'free' }); this.stats.free++;
+      }
+    }
+    this.pit.step(dt);
+    for (const t of this.pit.thuds) if (t.speed > 3.5) this.events.push({ type: 'thud', uid: t.uid, speed: t.speed });
+    for (const b of this.pit.fallen) this.win(b, b.uid !== this.lastHeld);
+    if (c.held) this.lastHeld = c.held.uid;
+    if (this.fever.left > 0) {
+      this.fever.left -= dt;
+      if (this.fever.left <= 0) {
+        this.fever.left = 0;
+        this.stats.bestFever = Math.max(this.stats.bestFever, this.fever.total);
+        this.events.push({ type: 'fever_end', paid: this.fever.total });
+      }
+    }
+    this.emaT += dt;
+    if (this.emaT >= 5) { this.ema += (this.emaBag / this.emaT - this.ema) * 0.2; this.emaBag = 0; this.emaT = 0; }
+  }
+
+  profitPerSec() { return this.ema; }
+
+  // Away pay: a share of what the machine was making, for at most 8 hours. Returns the coins paid.
   applyOffline(seconds) {
-    if (!this.up.auto || !(seconds > 60)) return null;
-    const secs = Math.min(seconds, RULES.offlineCap);
-    const rate = RULES.offlineRate + this.up.offline * UPGRADE_BY_ID.offline.per;
-    const coins = Math.floor(Math.max(0, this.profitPerSec()) * secs * rate * (1 + this.b.offline / 100));
-    if (!(coins > 0)) return null;
-    this.coins += coins;
-    this.lifetime += coins;
-    return { coins, seconds: secs };
+    if (!(seconds >= RULES.offlineMin) || !this.up.auto) return 0;
+    const rate = (RULES.offlineRate + UPGRADE_BY_ID.offline.per * this.up.offline) * (1 + this.b.offline / 100);
+    const paid = this.ema * Math.min(seconds, RULES.offlineCap) * rate;
+    if (!(paid > 0)) return 0;
+    this.coins += paid; this.lifetime += paid;
+    return paid;
   }
 
+  // ---------------------------------------------------------------- saving
   toJSON() {
+    const piles = this.piles.map((p) => (p ? p.slice() : null));
+    piles[this.machine] = [...this.pit.bodies.map((b) => b.id), ...this.queue.map((q) => q.id)];
     return {
-      v: 1, coins: this.coins + (this.spin ? this.spin.cost : 0), lifetime: this.lifetime, spins: this.spins, time: this.time,
-      up: { ...this.up }, betIx: this.betIx, autoOn: this.autoOn, loot: { ...this.loot },
-      crates: JSON.parse(JSON.stringify(this.crates)), melt: { ...this.melt }, pot: this.pot,
-      ended: this.ended, endedAt: this.endedAt || 0, deadEma: this.deadEma, stats: JSON.parse(JSON.stringify(this.stats)),
+      v: 2, coins: this.coins, lifetime: this.lifetime, time: this.time, up: { ...this.up }, loot: { ...this.loot },
+      machine: this.machine, piles, crates: { bought: this.crates.bought.slice(), dryL: this.crates.dryL, dryM: this.crates.dryM },
+      fever: this.fever.pts, autoOn: this.autoOn, count: this.count, ended: this.ended, ema: this.ema, stats: JSON.parse(JSON.stringify(this.stats)),
     };
   }
 
-  // Rebuilds a game from a save. Missing or broken fields fall back to a new game's values.
-  static fromJSON(o, seed) {
+  // Builds a game from saved data; anything missing or broken gets its default.
+  static fromJSON(data, seed) {
     const g = new Game(seed);
-    if (!o || typeof o !== 'object') return g;
-    const num = (v, d, min = 0) => (Number.isFinite(v) && v >= min ? v : d);
-    g.coins = num(o.coins, g.coins);
-    g.lifetime = num(o.lifetime, 0);
-    g.spins = Math.floor(num(o.spins, 0));
-    g.time = num(o.time, 0);
-    for (const u of UPGRADES) g.up[u.id] = Math.min(u.max, Math.floor(num(o.up && o.up[u.id], 0)));
-    g.betIx = Math.min(g.up.limit, Math.floor(num(o.betIx, 0)));
-    g.autoOn = !!o.autoOn && g.up.auto > 0;
-    for (const l of LOOT) { const n = Math.floor(num(o.loot && o.loot[l.id], 0)); if (n > 0) g.loot[l.id] = n; }
-    for (const c of CRATES) {
-      const s = (o.crates && o.crates[c.id]) || {};
-      g.crates[c.id] = { bought: Math.floor(num(s.bought, 0)), dryL: Math.floor(num(s.dryL, 0)), dryM: Math.floor(num(s.dryM, 0)) };
+    if (!data || typeof data !== 'object') return g;
+    const num = (v, d) => (Number.isFinite(v) && v >= 0 ? v : d);
+    g.coins = num(data.coins, g.coins); g.lifetime = num(data.lifetime, 0); g.time = num(data.time, 0);
+    for (const u of UPGRADES) g.up[u.id] = Math.min(u.max, Math.floor(num(data.up && data.up[u.id], 0)));
+    for (const p of PRIZES) { const n = Math.floor(num(data.loot && data.loot[p.id], 0)); if (n > 0) g.loot[p.id] = n; }
+    const cr = data.crates || {};
+    g.crates.bought = MACHINES.map((m, i) => Math.floor(num(cr.bought && cr.bought[i], 0)));
+    g.crates.dryL = Math.floor(num(cr.dryL, 0)); g.crates.dryM = Math.floor(num(cr.dryM, 0));
+    g.fever.pts = Math.min(RULES.feverNeed - 1, num(data.fever, 0));
+    g.autoOn = data.autoOn !== false;
+    g.count = Math.floor(num(data.count, 0));
+    g.ended = !!data.ended;
+    g.ema = num(data.ema, 0);
+    const st = data.stats || {};
+    for (const k of Object.keys(g.stats)) {
+      if (typeof g.stats[k] === 'number') g.stats[k] = num(st[k], 0);
+      else if (k === 'biggestId') g.stats[k] = PRIZE_BY_ID[st[k]] ? st[k] : null;
+      else for (const kk of Object.keys(g.stats[k])) g.stats[k][kk] = num(st[k] && st[k][kk], 0);
     }
-    const m = o.melt || {};
-    if (num(m.left, 0) > 0 && num(m.bet, 0) > 0) g.melt = { left: Math.floor(m.left), mult: num(m.mult, 1, 1), bet: m.bet, total: num(m.total, 0) };
-    g.pot = num(o.pot, g.pot);
-    g.ended = !!o.ended;
-    g.endedAt = num(o.endedAt, 0);
-    g.deadEma = Math.min(1, num(o.deadEma, 0.5));
-    const st = o.stats || {};
-    const fresh = blankStats();
-    for (const k of Object.keys(fresh)) {
-      if (typeof fresh[k] === 'number') g.stats[k] = num(st[k], 0);
-      else if (k === 'luckiest') g.stats.luckiest = st.luckiest && LOOT_BY_ID[st.luckiest.id] && Number.isFinite(st.luckiest.chance) ? { id: st.luckiest.id, chance: st.luckiest.chance } : null;
-      else for (const kk of Object.keys(fresh[k])) g.stats[k][kk] = num(st[k] && st[k][kk], 0);
-    }
+    const okPile = (list, ix) => (Array.isArray(list) ? list.filter((id) => PRIZE_BY_ID[id] && PRIZE_BY_ID[id].tier === ix).slice(0, RULES.capacity) : null);
+    g.piles = MACHINES.map((m, i) => okPile(data.piles && data.piles[i], i));
+    g.machine = Math.min(g.unlocked() - 1, Math.floor(num(data.machine, 0)));
     g.recalc();
+    g.fill(g.piles[g.machine] || g.startPile(g.machine));
+    g.piles[g.machine] = null;
+    g.events.length = 0;
     return g;
   }
 }
+
+export { RANK };
