@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Loot Lever sound check</title>
+<style>body{font:15px sans-serif;background:#1a1030;color:#ffe9a8;padding:20px}button{font-size:14px;margin:3px;padding:6px 10px;border-radius:8px;border:0;background:#ff4fd8;color:#fff;cursor:pointer}h2{margin:14px 0 4px}</style>
+</head><body>
+<!-- Used by tools/audio_check.mjs. To listen: `node tools/serve.mjs . 8080`, open /tools/audio_check.html and click. -->
+<h1>Loot Lever sounds</h1>
+<button id="unlock">Unlock (click first)</button> <button id="music">Music</button> <button id="hot">Meltdown music</button> <span id="state"></span>
+<div id="list"></div>
+<script>
+// Count the real-time contexts and record every source start on them: when it was asked for against the clock.
+window.__ctxCount = 0;
+window.__starts = [];
+{
+  const Real = window.AudioContext;
+  window.AudioContext = class extends Real { constructor(...a) { super(...a); window.__ctxCount += 1; } };
+  const orig = AudioScheduledSourceNode.prototype.start;
+  AudioScheduledSourceNode.prototype.start = function (when = 0, ...rest) {
+    if (this.context instanceof Real) window.__starts.push({ when, now: this.context.currentTime });
+    return orig.call(this, when, ...rest);
+  };
+  const bs = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (when = 0, ...rest) {
+    if (this.context instanceof Real) window.__starts.push({ when, now: this.context.currentTime });
+    return bs.call(this, when, ...rest);
+  };
+}
+</script>
+<script type="module">
+import { audio, Player, SOUNDS, lenOf, DEFAULT_VOLUME, MUSIC_LEVEL } from '../game/js/audio.js';
+import { seeded, KNEE, CEIL, LIMITS } from '../game/js/audio_engine.js';
+import { BPM, FORM } from '../game/js/audio_music.js';
+
+const RATE = 48000;
+const db = (x) => 20 * Math.log10(Math.max(x, 1e-9));
+const fakeGame = (patch = {}) => ({ cols: 5, betIx: 3, melt: { left: 0 }, spin: null, ev: () => 3, ...patch });
+
+// ----- offline rendering: the real Player on an OfflineAudioContext, driven by a script of timed acts.
+// spec: { seconds, volume, music, linear, seed, game, acts: [[time, kind, a, b]] }
+// kinds: 'ev' (events, game patch), 'ui' (name, arg), 'reveal' (rarity, isNew), 'play' (name, opts), 'game' (patch)
+async function render(spec) {
+  const ctx = new OfflineAudioContext(2, Math.ceil(RATE * spec.seconds), RATE);
+  const player = new Player(ctx, { rnd: seeded(spec.seed ?? 7), volume: spec.volume ?? DEFAULT_VOLUME, linear: !!spec.linear });
+  const game = fakeGame(spec.game);
+  const act = ([, kind, a, b]) => {
+    if (kind === 'ev') { if (b) Object.assign(game, b); player.handle(a, game); }
+    else if (kind === 'ui') player.ui(a, b);
+    else if (kind === 'reveal') player.reveal(a, b);
+    else if (kind === 'play') player.play(a, b || {});
+    else if (kind === 'game') { Object.assign(game, a); player.handle([], game); }
+  };
+  // one stop of the render per 128-frame block that has something to do
+  const stops = new Map();
+  const at = (time, fn) => {
+    const q = Math.ceil((time * RATE) / 128);
+    if (!stops.has(q)) stops.set(q, []);
+    stops.get(q).push(fn);
+  };
+  let ticks = 0; let steps = 0; let maxLive = 0;
+  if (spec.music) for (let time = 0; time < spec.seconds; time += 0.07) at(time, () => { ticks += 1; steps += player.tick(); });
+  for (const a of spec.acts || []) at(a[0], () => act(a));
+  for (const [q, fns] of [...stops].sort((x, y) => x[0] - y[0])) {
+    const run = () => { for (const fn of fns) fn(); maxLive = Math.max(maxLive, player.g.live); };
+    if (q === 0) { if (spec.music) player.setMusic(true); run(); } else ctx.suspend((q * 128) / RATE).then(() => { run(); ctx.resume(); });
+  }
+  if (spec.music && !stops.has(0)) player.setMusic(true);
+  const buf = await ctx.startRendering();
+  return { buf, player, info: { steps, ticks, peakLive: player.g.peakLive, started: player.g.started, refused: player.g.refused, played: player.stats.played, dropped: player.stats.dropped, liveAtEnd: player.g.live } };
+}
+
+// K weighting (ITU-R BS.1770, 48 kHz) and a 200 Hz high pass on top: about what a laptop speaker can play.
+function weigh(x) {
+  const stages = [
+    [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585],
+    [1, -2, 1, -1.99004745483398, 0.99007225036621],
+  ];
+  const w0 = (2 * Math.PI * 200) / RATE; const al = Math.sin(w0) / (2 * Math.SQRT1_2); const c = Math.cos(w0);
+  stages.push([(1 + c) / 2 / (1 + al), -(1 + c) / (1 + al), (1 + c) / 2 / (1 + al), (-2 * c) / (1 + al), (1 - al) / (1 + al)]);
+  let y = Float64Array.from(x);
+  for (const [b0, b1, b2, a1, a2] of stages) {
+    const out = new Float64Array(y.length);
+    let x1 = 0; let x2 = 0; let y1 = 0; let y2 = 0;
+    for (let i = 0; i < y.length; i++) {
+      const v = b0 * y[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+      x2 = x1; x1 = y[i]; y2 = y1; y1 = v; out[i] = v;
+    }
+    y = out;
+  }
+  return y;
+}
+function stats(buf, volume) {
+  const L = buf.getChannelData(0); const R = buf.getChannelData(1); const n = L.length;
+  let peak = 0; let first = -1; let last = -1; let lead = 0; let knee = 0; let flat = 0;
+  const leadN = Math.floor(RATE * 0.03);
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(Math.abs(L[i]), Math.abs(R[i]));
+    if (a > peak) peak = a;
+    if (a >= 0.02 && first < 0) first = i;
+    if (a >= 0.002) last = i;
+    if (i < leadN && a > lead) lead = a;
+    if (a > KNEE * volume) knee += 1;
+    if (a > 0.975 * volume) flat += 1;
+  }
+  const wl = weigh(L); const wr = weigh(R);
+  const win = Math.floor(RATE * 0.1);
+  let acc = 0; let best = 0; let total = 0;
+  for (let i = 0; i < n; i++) {
+    const p = wl[i] * wl[i] + wr[i] * wr[i];
+    acc += p; total += p;
+    if (i >= win) acc -= wl[i - win] * wl[i - win] + wr[i - win] * wr[i - win];
+    if (i >= win - 1 && acc > best) best = acc;
+  }
+  let tail = 0;
+  for (let i = Math.max(0, n - Math.floor(RATE * 0.15)); i < n; i++) tail = Math.max(tail, Math.abs(L[i]), Math.abs(R[i]));
+  const span = Math.max(1, last - Math.max(0, first) + 1);
+  return {
+    peak, lead, tail,
+    onset: first < 0 ? -1 : first / RATE,
+    length: last < 0 ? 0 : (last + 1) / RATE,
+    loud: 10 * Math.log10(Math.max(best / win, 1e-12)) - 0.691, // the loudest 100 ms, LUFS-like
+    level: 10 * Math.log10(Math.max(total / span, 1e-12)) - 0.691, // over the whole audible stretch
+    knee: (100 * knee) / n, flat: (100 * flat) / n,
+  };
+}
+// How much the limiter changed the signal: the same script without it, compared sample by sample.
+async function limiterCost(spec, buf) {
+  const lin = (await render({ ...spec, linear: true })).buf;
+  let err = 0; let sig = 0; let mixPeak = 0; let worst = 0;
+  const v = spec.volume ?? DEFAULT_VOLUME;
+  const win = Math.floor(RATE * 0.5); let e = 0; let s = 0; const es = []; const ss = [];
+  for (let c = 0; c < 2; c++) {
+    const a = buf.getChannelData(c); const b = lin.getChannelData(c);
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i] - b[i]; err += d * d; sig += b[i] * b[i];
+      if (Math.abs(b[i]) > mixPeak) mixPeak = Math.abs(b[i]);
+      const j = Math.floor(i / win); es[j] = (es[j] || 0) + d * d; ss[j] = (ss[j] || 0) + b[i] * b[i];
+    }
+  }
+  for (let j = 0; j < es.length; j++) if (ss[j] > 1e-6) worst = Math.max(worst, es[j] / ss[j]);
+  return { mixPeak: mixPeak / v, dist: 10 * Math.log10(Math.max(err / Math.max(sig, 1e-12), 1e-12)), distWorst: 10 * Math.log10(Math.max(worst, 1e-12)) };
+}
+function wav(buf) {
+  const n = buf.length; const L = buf.getChannelData(0); const R = buf.getChannelData(1);
+  const bytes = new Uint8Array(44 + n * 4); const dv = new DataView(bytes.buffer);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+  str(0, 'RIFF'); dv.setUint32(4, 36 + n * 4, true); str(8, 'WAVEfmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 2, true);
+  dv.setUint32(24, RATE, true); dv.setUint32(28, RATE * 4, true); dv.setUint16(32, 4, true); dv.setUint16(34, 16, true); str(36, 'data'); dv.setUint32(40, n * 4, true);
+  for (let i = 0; i < n; i++) { dv.setInt16(44 + i * 4, Math.round(Math.max(-1, Math.min(1, L[i])) * 32767), true); dv.setInt16(46 + i * 4, Math.round(Math.max(-1, Math.min(1, R[i])) * 32767), true); }
+  let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+// Renders a script and measures it. spec.cost: also measure what the limiter changed. spec.wav: return the audio.
+async function measure(spec) {
+  const { buf, info } = await render(spec);
+  const out = { ...stats(buf, spec.volume ?? DEFAULT_VOLUME), ...info };
+  if (spec.cost) Object.assign(out, await limiterCost(spec, buf));
+  if (spec.wav) out.wav = wav(buf);
+  return out;
+}
+
+// ----- live: the game's own `audio` on a real AudioContext
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const live = {
+  // nothing may throw, sound or make a context before unlock(); a muted game makes no context even on unlock()
+  before() {
+    let threw = '';
+    try {
+      audio.handle([{ type: 'spin_start', dur: 1.1 }, { type: 'spin_end', tier: 'insane', jackpot: 5 }, { type: 'melt_start' }, { type: 'ending' }], fakeGame());
+      audio.handle(null, null); audio.handle([null, {}, { type: 'nope' }]); audio.handle();
+      for (const n of ['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever', 'bet', 'nonsense', undefined]) audio.ui(n);
+      for (const r of ['C', 'U', 'R', 'E', 'L', 'M', 'X', undefined]) audio.reveal(r, true);
+      audio.setVolume(0.5); audio.setVolume('x'); audio.setVolume(DEFAULT_VOLUME); audio.setMusic(false); audio.setMusic(true); audio.play('big');
+      const none = window.__ctxCount;
+      audio.setMuted(true); audio.unlock(); audio.ui('click');
+      return { threw, contexts: none, contextsMuted: window.__ctxCount, starts: window.__starts.length };
+    } catch (e) { return { threw: String(e) }; }
+  },
+  state: () => (audio.debug.ctx ? audio.debug.ctx.state : 'none'),
+  // every sound: play() must start its first source at the context's clock, and return at once
+  each() {
+    const p = audio.debug.player; const out = [];
+    audio.setMusic(false);
+    const caps = { ...LIMITS };
+    LIMITS.low = LIMITS.normal = LIMITS.hard = 1e6; // every sound at the same moment: only here
+    for (const name of Object.keys(SOUNDS)) {
+      window.__starts.length = 0;
+      const t0 = performance.now();
+      const ok = p.play(name, { force: true });
+      const ms = performance.now() - t0;
+      const lag = window.__starts.length ? Math.min(...window.__starts.map((s) => (s.when === 0 ? 0 : s.when - s.now))) : null;
+      out.push({ name, ok, ms, lag, nodes: window.__starts.length });
+    }
+    Object.assign(LIMITS, caps);
+    return out;
+  },
+  // a flood: five seconds of events far faster than any game sends them
+  async flood(seconds = 4) {
+    const p = audio.debug.player; const g = p.g;
+    g.peakLive = 0; const s0 = { ...p.stats }; const started0 = g.started;
+    const game = fakeGame({ cols: 6 });
+    const t0 = performance.now(); let frames = 0; let slowest = 0;
+    while (performance.now() - t0 < seconds * 1000) {
+      const f0 = performance.now();
+      const tier = ['none', 'win', 'win', 'big', 'mega', 'insane'][frames % 6];
+      audio.handle([{ type: 'spin_end', tier, total: 9, bet: 1, fires: frames % 3, lucky: frames % 7 ? 0 : 3, refund: frames % 2, jackpot: frames % 50 ? 0 : 9 },
+        { type: 'spin_start', dur: 0.22, free: frames % 9 === 0 }, { type: 'upgrade' }, { type: 'crate', n: [1, 10, 100][frames % 3] },
+        ...(frames % 40 === 0 ? [{ type: 'melt_start' }, { type: 'set', kind: 'full' }, { type: 'crate_unlock' }] : []), ...(frames % 60 === 5 ? [{ type: 'melt_end' }, { type: 'stage' }] : [])], game);
+      for (let i = 0; i < 4; i++) audio.reveal('CURELM'[(frames + i) % 6], true);
+      audio.ui(['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever', 'bet'][frames % 8]);
+      slowest = Math.max(slowest, performance.now() - f0);
+      frames += 1;
+      await sleep(8);
+    }
+    return { frames, slowest, peakLive: g.peakLive, cap: LIMITS.hard, played: p.stats.played - s0.played, dropped: p.stats.dropped - s0.dropped, started: g.started - started0, refused: g.refused };
+  },
+  // after the last sound has rung out every voice must have unplugged itself
+  async drained(timeout = 14000) {
+    const g = audio.debug.player.g; const t0 = performance.now();
+    while (g.live > 0 && performance.now() - t0 < timeout) await sleep(100);
+    return { live: g.live, waited: (performance.now() - t0) / 1000 };
+  },
+  // the music: runs on its own clock, stops in a hidden tab, comes back without a burst of late notes
+  async music() {
+    const p = audio.debug.player; const ctx = audio.debug.ctx; const out = {};
+    const hide = (h) => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); };
+    audio.setMusic(true);
+    await sleep(300);
+    const a = { steps: p.music.steps, t: ctx.currentTime };
+    await sleep(2500);
+    const b = { steps: p.music.steps, t: ctx.currentTime };
+    out.stepsPerSec = (b.steps - a.steps) / (b.t - a.t); out.expected = (BPM / 60) * 4;
+    out.liveWhilePlaying = p.g.live;
+    hide(true);
+    await sleep(900);
+    out.hiddenState = ctx.state; const c = p.music.steps;
+    await sleep(700);
+    out.hiddenSteps = p.music.steps - c;
+    window.__starts.length = 0;
+    hide(false);
+    await sleep(250);
+    out.backState = ctx.state;
+    out.backNotes = window.__starts.length; // sources booked in the first quarter second back
+    out.backLate = window.__starts.filter((s) => s.when < s.now - 0.03).length;
+    out.backSteps = p.music.steps - c - out.hiddenSteps;
+    await sleep(600);
+    out.resumedSteps = p.music.steps - c;
+    // muting puts the context to sleep, un-muting wakes it
+    audio.setMuted(true); window.__starts.length = 0; audio.ui('click'); audio.reveal('M', true); audio.handle([{ type: 'stage' }], fakeGame());
+    out.mutedStarts = window.__starts.length;
+    await sleep(700);
+    out.mutedState = ctx.state;
+    audio.setMuted(false);
+    await sleep(300);
+    out.unmutedState = ctx.state;
+    audio.setMusic(false);
+    await sleep(500);
+    out.musicGainOff = p.g.mu.gain.value;
+    return out;
+  },
+};
+
+window.check = { measure, live, names: Object.keys(SOUNDS), lens: Object.fromEntries(Object.keys(SOUNDS).map((n) => [n, SOUNDS[n].len instanceof Function ? null : SOUNDS[n].len])), lenOf, KNEE, CEIL, LIMITS, DEFAULT_VOLUME, MUSIC_LEVEL, BPM, bars: FORM.length };
+window.audio = audio;
+
+// ----- buttons, for listening by hand
+const list = document.getElementById('list');
+const add = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = () => { audio.unlock(); fn(); }; list.append(b); };
+const head = (text) => { const h = document.createElement('h2'); h.textContent = text; list.append(h); };
+const game = fakeGame();
+const ev = (events, patch) => () => { Object.assign(game, patch || {}); audio.handle(events, game); };
+head('spin');
+for (const dur of [1.1, 0.6, 0.22]) { add(`spin ${dur}s`, ev([{ type: 'spin_start', dur, free: false }])); add(`free spin ${dur}s`, ev([{ type: 'spin_start', dur, free: true }])); }
+head('spin end');
+for (const tier of ['win', 'big', 'mega', 'insane']) add(tier, ev([{ type: 'spin_end', tier, total: 6, bet: 1 }]));
+add('jackpot', ev([{ type: 'spin_end', tier: 'win', total: 6, bet: 1, jackpot: 99 }]));
+add('lucky', ev([{ type: 'spin_end', tier: 'none', lucky: 3 }])); add('refund', ev([{ type: 'spin_end', tier: 'none', refund: 1 }]));
+add('1 FIRE', ev([{ type: 'spin_end', tier: 'none', fires: 1 }])); add('2 FIRE', ev([{ type: 'spin_end', tier: 'none', fires: 2 }]));
+head('events');
+add('melt_start', ev([{ type: 'melt_start' }])); add('melt_more', ev([{ type: 'melt_more' }])); add('melt_end', ev([{ type: 'melt_end' }]));
+add('upgrade', ev([{ type: 'upgrade' }])); add('stage', ev([{ type: 'upgrade' }, { type: 'stage' }]));
+for (const n of [1, 10, 100]) add(`crate x${n}`, ev([{ type: 'crate', n }]));
+add('set', ev([{ type: 'set', kind: 'set' }])); add('full set', ev([{ type: 'set', kind: 'full' }])); add('crate_unlock', ev([{ type: 'crate_unlock' }])); add('ending', ev([{ type: 'ending' }]));
+head('reveal');
+for (const r of 'CURELM') { add(r, () => audio.reveal(r, false)); add(`${r} new`, () => audio.reveal(r, true)); }
+head('interface');
+for (const n of ['click', 'buy', 'deny', 'tab', 'open', 'close', 'lever']) add(n, () => audio.ui(n));
+add('bet up', () => audio.ui('bet', 1)); add('bet down', () => audio.ui('bet', -1));
+let music = true;
+document.getElementById('unlock').onclick = () => { audio.setMuted(false); audio.unlock(); audio.ui('click'); document.getElementById('state').textContent = live.state(); };
+document.getElementById('music').onclick = () => { audio.unlock(); music = !music; audio.setMusic(music); };
+document.getElementById('hot').onclick = () => { audio.unlock(); game.melt.left = game.melt.left ? 0 : 8; audio.handle([], game); };
+document.body.dataset.ready = '1';
+</script></body></html>
