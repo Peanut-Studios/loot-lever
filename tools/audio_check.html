@@ -300,8 +300,10 @@ const live = {
     }
     return { frames, slowest, peakLive: g.peakLive, cap: LIMITS.hard, played: p.stats.played - s0.played, dropped: p.stats.dropped - s0.dropped, started: g.started - started0, refused: g.refused };
   },
-  // A bot plays `minutes` of a real game as fast as it can, 60 steps a game second, and every step's events go
-  // to the Player with a frame() after them (straight to the Player: here a throw is a failure, not swallowed).
+  // A bot plays `minutes` of a real game, 60 steps a game second and at most 60 times faster than the sound
+  // clock (the Player thins sounds by that clock, so a faster machine would otherwise hear a different game),
+  // and every step's events go to the Player with a frame() after them (straight to the Player: here a throw
+  // is a failure, not swallowed).
   // Then 2,000 events in one call, twice. Nothing may throw, and the voices stay under the cap.
   async bot(minutes = 5) {
     const p = audio.debug.player; const g = p.g;
@@ -309,6 +311,7 @@ const live = {
     const game = new Game(11); const bot = new Bot();
     const out = { threw: '', steps: 0, events: 0, slowest: 0 };
     let next = 0;
+    const ctx = audio.debug.ctx; const clock0 = ctx ? ctx.currentTime : 0; const real0 = performance.now();
     try {
       const total = Math.round(minutes * 60 * FPS);
       for (let i = 0; i < total; i++) {
@@ -321,7 +324,11 @@ const live = {
         p.frame(game, 1 / FPS);
         out.slowest = Math.max(out.slowest, performance.now() - f0);
         out.steps += 1;
-        if (i % 600 === 599) await sleep(0); // let the audio clock and the voices' endings through
+        if (i % 600 === 599) {
+          await sleep(0); // let the audio clock and the voices' endings through
+          // wait for the sound clock (a stuck clock may hold the game up for 30 s in all, no more)
+          while (ctx && ctx.currentTime - clock0 < (i + 1) / FPS / 60 && performance.now() - real0 < 30000) await sleep(5);
+        }
       }
       out.afterGame = { played: p.stats.played - s0.played, dropped: p.stats.dropped - s0.dropped, peakLive: g.peakLive };
       const pile = [];
