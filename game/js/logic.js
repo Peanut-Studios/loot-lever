@@ -570,7 +570,10 @@ export class Game {
 
   blend(k) {
     this.blended = false;
-    if (!(k >= 0 && k < 1)) return;
+    if (!(k < 1)) return;
+    // step() leaves `acc` a hair under zero when a frame ends right on a step (it counts a step from
+    // 1e-9 short of one): that is the start of the step, not a whole one
+    if (k < 0) k = 0;
     this.blended = true;
     const c = this.claw; const w = c.was;
     // (a jump of more than 0.5 m in one step is not a move: a new machine, a load)
