@@ -110,7 +110,7 @@ export class Game {
   speedMult() { return (1 + UPGRADE_BY_ID.speed.per * this.up.speed) * (1 + this.b.speed / 100) * (this.inFever() ? RULES.feverSpeed : 1); }
   grabR() { return CLAW.grabR * (1 + UPGRADE_BY_ID.wide.per * this.up.wide) * (1 + this.b.wide / 100); }
   swayDamp() { return CLAW.swayDamp * (1 + 1.2 * this.up.steady); }
-  swayGain() { return CLAW.swayGain * (1 - UPGRADE_BY_ID.steady.per * this.up.steady * 0.6); }
+  swayGain() { return CLAW.swayGain * (1 - UPGRADE_BY_ID.steady.per * this.up.steady); }
   // What a prize pays right now (before twin and every-10th luck).
   payMult(tier) {
     const b = this.b;
@@ -185,7 +185,7 @@ export class Game {
   }
 
   inside() { return this.pit.bodies.length + this.queue.length; }
-  trickleCap() { return RULES.trickleCap + 2 * this.up.restock; }
+  trickleCap() { return RULES.trickleCap + this.up.restock; }
   trickleEvery() { return RULES.trickleEvery * UPGRADE_BY_ID.restock.per ** this.up.restock; }
 
   spawn(id, from) {

@@ -1,29 +1,30 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8">
-<!-- itch.io cover, 630x500. Rendered by tools/cover.mjs: the MEGA MACHINE on a jackpot (the scene demo
-     harness stages it), the title on top and loot spilling out below. -->
+<!-- itch.io cover, 630x500. Rendered by tools/cover.mjs: the first machine full of plush with the claw
+     carrying one home (the scene demo page stages it), the title on top and prizes spilling out below. -->
 <style>
   @font-face { font-family: 'Luckiest Guy'; src: url('../game/assets/fonts/LuckiestGuy-Regular.ttf'); }
   @font-face { font-family: 'Rubik'; src: url('../game/assets/fonts/Rubik-Variable.ttf'); font-weight: 300 900; }
   html, body { margin: 0; width: 630px; height: 500px; overflow: hidden; background: #1a0633; }
-  iframe { position: absolute; left: 0; top: 0; width: 630px; height: 500px; border: 0; }
-  .shade { position: absolute; inset: 0; background: linear-gradient(rgba(20, 4, 44, .82) 0, rgba(20, 4, 44, 0) 30%, rgba(20, 4, 44, 0) 74%, rgba(20, 4, 44, .88) 100%); }
-  .title { position: absolute; top: 10px; left: 0; right: 0; text-align: center; font: 400 84px/1 'Luckiest Guy'; letter-spacing: .03em;
+  iframe { position: absolute; left: 0; top: 34px; width: 630px; height: 500px; border: 0; }
+  .shade { position: absolute; inset: 0; background: linear-gradient(rgba(20, 4, 44, .9) 0, rgba(20, 4, 44, .55) 17%, rgba(20, 4, 44, 0) 30%, rgba(20, 4, 44, 0) 72%, rgba(20, 4, 44, .9) 100%); }
+  .title { position: absolute; top: 8px; left: 0; right: 0; text-align: center; font: 400 86px/1 'Luckiest Guy'; letter-spacing: .03em;
     background: linear-gradient(#fff6c2 8%, #ffd23a 42%, #ff9d1a 60%, #ff3ea5 92%); -webkit-background-clip: text; background-clip: text; color: transparent;
-    filter: drop-shadow(0 3px 0 #4a0a52) drop-shadow(0 6px 0 #2a0638) drop-shadow(0 10px 14px rgba(0, 0, 0, .55)); -webkit-text-stroke: 0; }
+    filter: drop-shadow(0 3px 0 #4a0a52) drop-shadow(0 6px 0 #2a0638) drop-shadow(0 10px 14px rgba(0, 0, 0, .55)); }
   .tag { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center; font: 800 17px/1 'Rubik'; letter-spacing: .14em; color: #fff4d6; text-shadow: 0 2px 0 #2a0638, 0 0 12px rgba(0, 0, 0, .8); }
-  .loot { position: absolute; width: 92px; height: 92px; filter: drop-shadow(0 8px 10px rgba(0, 0, 0, .55)); }
+  .prize { position: absolute; width: 120px; height: 120px; filter: drop-shadow(0 8px 10px rgba(0, 0, 0, .55)); }
 </style></head>
 <body>
-<iframe id="machine" src="scene_demo.html?stage=3&state=jackpot&w=630&h=500&at=1.0&seed=5"></iframe>
+<iframe id="machine" src="scene_demo.html?manual=1&seed=5"></iframe>
 <div class="shade"></div>
-<img class="loot" src="../game/assets/sprites/crate_gift.png" style="left:-6px;top:330px;transform:rotate(-14deg)">
-<img class="loot" src="../game/assets/sprites/unicorn.png" style="left:64px;top:372px;width:84px;height:84px;transform:rotate(8deg)">
-<img class="loot" src="../game/assets/sprites/crate_box.png" style="left:538px;top:326px;transform:rotate(12deg)">
-<img class="loot" src="../game/assets/sprites/crate_pod.png" style="left:476px;top:376px;width:84px;height:84px;transform:rotate(-9deg)">
-<img class="loot" src="../game/assets/sprites/die.png" style="left:8px;top:240px;width:66px;height:66px;transform:rotate(-20deg)">
+<img class="prize" src="../game/assets/prizes/corgi.png" style="left:6px;top:318px;width:136px;height:136px;transform:rotate(-10deg)">
+<img class="prize" src="../game/assets/prizes/narwhal.png" style="left:-22px;top:218px;width:104px;height:104px;transform:rotate(-18deg)">
+<img class="prize" src="../game/assets/prizes/ghost.png" style="left:96px;top:384px;width:92px;height:92px;transform:rotate(9deg)">
+<img class="prize" src="../game/assets/prizes/luckycat.png" style="left:490px;top:312px;width:140px;height:140px;transform:rotate(10deg)">
+<img class="prize" src="../game/assets/prizes/donut.png" style="left:548px;top:222px;width:100px;height:100px;transform:rotate(16deg)">
+<img class="prize" src="../game/assets/prizes/alien.png" style="left:438px;top:388px;width:90px;height:90px;transform:rotate(-8deg)">
 <div class="title">LOOT LEVER</div>
-<div class="tag">SPIN · WIN · UNBOX WEIRD LOOT</div>
+<div class="tag">GRAB · WIN · COLLECT 72 PLUSH PRIZES</div>
 <script type="module">
 await document.fonts.load('20px "Luckiest Guy"');
 await document.fonts.load('800 17px "Rubik"');
@@ -34,7 +35,14 @@ for (let i = 0; i < 600; i++) {
   if (b && b.dataset.ready === '1') break;
   await new Promise((r) => setTimeout(r, 50));
 }
-const info = frame.contentDocument.getElementById('info');
-if (info) info.style.display = 'none';
+const demo = frame.contentWindow.demo;
+demo.fill(30);
+demo.grip(12);
+demo.grab();
+// until the claw is on its way up with a prize
+for (let i = 0; i < 400 && !(demo.game.claw.held && demo.game.claw.phase === 'up' && demo.game.claw.y > 2.4); i++) demo.advance(1 / 30);
+demo.win('L');
+demo.advance(0.35);
+demo.scene.settle();
 document.body.dataset.ready = '1';
 </script></body></html>

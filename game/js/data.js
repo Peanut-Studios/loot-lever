@@ -32,7 +32,7 @@ export const RULES = {
   startCoins: 0,
   dt: 1 / 60, // one physics step
   gravity: 14,
-  capacity: 34, // prizes the machine holds; crates do not fit past it
+  capacity: 36, // prizes the machine holds; crates do not fit past it
   trickleEvery: 5, // seconds between free prizes from the PRIZE GUY
   trickleCap: 12, // he stops when this many prizes are inside...
   trickleNeed: 3, // ...unless fewer than this many prizes in reach are light enough to hold: nobody gets stuck
@@ -66,7 +66,7 @@ export const UPGRADES = [
   { id: 'value', name: 'PRICE TAGS', art: 'Label', base: 10, growth: 3.6, max: 40, per: 1.12, text: 'All prizes pay x1.12' },
   { id: 'restock', name: 'PRIZE GUY', art: 'Package', base: 15, growth: 5, max: 8, per: 0.85, text: 'Free prizes arrive faster, and more fit' },
   { id: 'wide', name: 'BIG CLAW', art: 'Lobster', base: 150, growth: 12, max: 6, per: 0.1, text: 'Wider claw: easier to grab' },
-  { id: 'steady', name: 'STEADY CABLE', art: 'Anchor', base: 120, growth: 10, max: 5, per: 0.2, text: 'The claw swings 20% less' },
+  { id: 'steady', name: 'STEADY CABLE', art: 'Anchor', base: 120, growth: 10, max: 5, per: 0.12, text: 'The claw swings less and settles sooner' },
   { id: 'luck', name: 'LUCKY STOCK', art: 'Four leaf clover', base: 2000, growth: 20, max: 10, per: 5, text: 'Rare prizes show up more' },
   { id: 'fever', name: 'FEVER TIME', art: 'Fire', base: 5000, growth: 60, max: 5, per: 1, text: 'FEVER lasts 2 s longer and pays x0.5 more' },
   { id: 'bulk', name: 'FORKLIFT', art: 'Tractor', base: 20000, growth: 1, max: 1, per: 1, text: 'Buy 3 crates at once' },
@@ -94,7 +94,7 @@ export const LUCK_WEIGHT = { C: 0, U: 0, R: 0.02, E: 0.03, L: 0.03, M: 0.015 };
 // Effect kinds of a prize you own (value v is multiplied by its level unless noted):
 //  pay v       all prizes pay +v%              own v      prizes of its machine pay +v%
 //  grip v      grip +v%                        speed v    the claw is v% faster
-//  luck v      rare prizes v% more likely      discount v crates cost v% less
+//  luck v      v luck points (LUCK_WEIGHT)     discount v crates cost v% less
 //  fever v     FEVER fills v% faster           offline v  away pay +v%
 //  twin v      v% chance a prize pays twice    wide v     claw v% wider
 //  magnet      prizes are pulled to the middle of the claw: grabs count as better centred (v + level/20)

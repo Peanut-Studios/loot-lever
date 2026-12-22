@@ -12,7 +12,7 @@ save.js      Saver (localStorage + IndexedDB), save codes
 plush.js     the plush kit: builds a prize's 3D model            three.js, no DOM
 looks.js     one small function per prize (what it looks like)   uses the kit only
 scene.js     the 3D machine on the stage canvas (three.js)       + scene_*.js
-audio.js     all sound, synthesized (Web Audio)                  + audio_engine.js, audio_sfx.js, audio_music.js
+audio.js     all sound, synthesized (Web Audio)                  + audio_engine.js, audio_sfx.js, audio_motor.js, audio_music.js
 ui.js        panels, modals, toasts, tooltips                    + ui_*.js
 main.js      wiring: the frame loop, input, saving, window.__pw
 ```
@@ -93,6 +93,7 @@ export class Scene {
   still(on)                      // tests: stop drawing (update still runs)
   settle()                       // tests: draw one frame now, whatever changed
   stats()                        // { calls, triangles, frames } of the last draw (the smoke test prints it)
+  setPad(view, top, bottom)      // share of the stage (0..1) the page covers with overlays in that view: the machine is framed clear of them
 }
 ```
 `update` must make a mesh for every body in `game.pit.bodies` it has none for (by `uid`) and drop the meshes whose body is gone; events only add effects. So the scene is always right after `sync`, a load or a missed event.
@@ -118,6 +119,8 @@ export const audio = {
   play(name)               // 'set' 'setFull' 'unlock' 'ending'
 }
 ```
+The big fanfares have two possible owners: once the UI has called `play()` for one of the four names, `handle()` leaves those to the UI (it plays them when its notice or modal shows); a UI that never calls `play` still gets them from `handle()`. A `reveal()` while the win's own jingle is still sounding plays only a card shimmer.
+
 No audio files. No sound may lag: schedule at `ctx.currentTime`. With a fast claw (several wins a second in FEVER) sounds are thinned out so it never turns to mush. Louder, longer and sillier for rarer prizes. `tools/audio_check.mjs` renders each sound offline and checks it is audible, starts at once and does not clip.
 
 ## `ui.js`
@@ -148,8 +151,10 @@ The page runs light too: no `backdrop-filter`, no animated full-page backdrop, n
 - `[data-up="<upgrade id>"]` the buy button of an upgrade (has `disabled` when it cannot be bought; `.maxed` when maxed).
 - `[data-crate="1"]`, `[data-crate="3"]` buy crates for the machine on screen (`disabled` when it cannot be bought; the 3 is hidden before FORKLIFT).
 - `[data-machine="<index 0-5>"]` walk to that machine (`disabled` while locked or while the claw is busy; class `on` for the one on screen).
-- `[data-act="close"]` closes the open modal or reveal. `#modal.on` while a modal is open. The new-prize reveal is `#reveal.on`.
-- `[data-set="popups"][data-val="all|rare|legend|mythic"]` in the settings modal.
+- `[data-act="unlock"]` on the row of the next machine: buys NEXT MACHINE (the same as `[data-up="machine"]`). `[data-act="mute"]` the mute button.
+- `[data-act="close"]` closes the open modal or reveal. `#modal.on` while a modal is open. The new-prize reveal is `#reveal.on`: with several new prizes waiting, close shows the next card and `.on` stays until the last one is closed.
+- In the settings modal: `[data-set="popups"][data-val="all|rare|legend|mythic"]`, `[data-set="fps"][data-val="60|30"]`, `[data-set="sound|music|notices|clickDrop|volume"]`, `[data-do="export|import|reset"]`. In the collection: `[data-tab]` per machine.
+- Body classes: `hot` during FEVER, `muted`, `lite`.
 - `[data-act="loot"]`, `[data-act="stats"]`, `[data-act="settings"]`, `[data-act="odds"]` open those modals.
 - `#coins` shows the coins, `#rate` the coins per second, `#lootCount` like `12/72`.
 - `window.__pw = { game (getter), settings, scene, ui, audio, saver, pace, advance(sec), save(), act(botAction) }`. `act` runs a bot action through the same code paths as a click. `advance(0)` sends out the events a click left waiting and refreshes the page without waiting for a frame. `pace` is the frame loop's own measure: `ms` between frames, `work` (script ms in a frame) and `lite`.

@@ -124,7 +124,7 @@ export function upgradeInfo(g, u) {
     case 'value': return { fx: `Prizes pay ${step(mult(u.per ** lv), mult(u.per ** (lv + 1)))}`, more: '' };
     case 'restock': {
       const t = (n) => `${trim(RULES.trickleEvery * u.per ** n, 1)}s`;
-      const cap = (n) => RULES.trickleCap + 2 * n;
+      const cap = (n) => RULES.trickleCap + n;
       return { fx: `Free one every ${step(t(lv), t(lv + 1))}`, more: `He keeps going until ${cap(lv)} prizes are inside${max ? '' : ` (next: ${cap(lv + 1)})`}.` };
     }
     case 'wide': return { fx: `Claw width ${step(`+${Math.round(u.per * lv * 100)}%`, `+${Math.round(u.per * (lv + 1) * 100)}%`)}`, more: 'A wider claw catches prizes further from its middle.' };
