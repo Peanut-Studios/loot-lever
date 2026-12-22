@@ -147,14 +147,20 @@ function deliver(events) {
 let last = performance.now();
 let mood = '';
 // Frames that drag (no GPU): style.css drops the glass blur and the big effects under body.lite.
-const pace = { seen: 0, slow: 0, lite: false };
+// Judged over two seconds of frames (or 45 frames, whichever comes first), so a machine that
+// only manages a frame or two a second is caught as well. `ms` and `work` are running averages
+// of the time between frames and of the script time in a frame (the smoke test prints them).
+const pace = { seen: 0, slow: 0, span: 0, lite: false, ms: 0, work: 0 };
 function watchPace(real) {
-  if (pace.lite || real > 0.25) return; // a pause (hidden tab) is not a slow frame
+  if (document.hidden || real > 3) return; // a pause (hidden tab, a sleeping laptop) is not a slow frame
+  pace.ms = pace.ms ? pace.ms * 0.9 + real * 100 : real * 1000;
+  if (pace.lite) return;
   pace.seen++;
+  pace.span += real;
   if (real > 0.03) pace.slow++;
-  if (pace.seen < 45) return;
-  if (pace.slow > 30) { pace.lite = true; document.body.classList.add('lite'); }
-  pace.seen = 0; pace.slow = 0;
+  if (pace.seen < 45 && pace.span < 2) return;
+  if (pace.seen >= 3 && pace.slow > pace.seen * 2 / 3) { pace.lite = true; document.body.classList.add('lite'); }
+  pace.seen = 0; pace.slow = 0; pace.span = 0;
 }
 function frame(now) {
   watchPace((now - last) / 1000);
@@ -169,6 +175,8 @@ function frame(now) {
   backdrop.draw();
   scene.draw();
   if (started) { saveClock += dt; if (saveClock >= SAVE_EVERY) save(); }
+  const work = performance.now() - now;
+  pace.work = pace.work ? pace.work * 0.9 + work * 0.1 : work;
   requestAnimationFrame(frame);
 }
 
@@ -243,7 +251,7 @@ requestAnimationFrame(frame);
 // Hooks for the browser smoke test (tests/smoke.mjs). Keep these.
 window.__pw = {
   get game() { return game; },
-  settings, scene, ui, audio, saver,
+  settings, scene, ui, audio, saver, pace,
   // Moves game time by `sec` in slices of at most 0.1 s; each slice's events go out as in a frame.
   advance(sec) {
     let left = sec;

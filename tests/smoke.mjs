@@ -1,7 +1,8 @@
 // Browser smoke test: serves the game and lets the playtest bot play a whole game through
 // real clicks on the real page (SPIN, the bet, upgrades, crates, the crate reveal), fails on
-// any script error, and saves screenshots. Game time is driven by the test (?manual=1), so
-// it does not depend on how fast the machine renders.
+// any script error, and saves screenshots. Game time is driven by the test (?manual=1) and
+// the test waits for frames, not for fixed times, so it does not depend on how fast the
+// machine renders (a build machine without a GPU can draw only a few frames a second).
 // Run: node tests/smoke.mjs [dir]   (dir defaults to game/; verify.sh passes build/web)
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -24,6 +25,20 @@ const watch = (page) => {
   page.on('requestfailed', (r) => errors.push(`request failed: ${r.url()}`));
 };
 const shot = (page, name) => page.screenshot({ path: `${OUT}/${name}.png` });
+const T = 20000; // how long a click or a wait may take on a slow machine
+// Waits for the page's next frame: events from a click go out there (the game's own frame
+// callback is queued before this one, so it has run by the time this resolves).
+const frames = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+const pace = (page) => page.evaluate(() => { const p = window.__pw.pace; return `${Math.round(p.ms)} ms a frame, ${p.work.toFixed(1)} ms of it script, ${p.lite ? 'lite page' : 'full page'}`; });
+// Why a click could not land: the state of the button and what lies on top of it.
+const describe = (page, sel) => page.evaluate((sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return `${sel}: not on the page`;
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}${e.className && e.className.baseVal === undefined ? `.${String(e.className).trim().replace(/\s+/g, '.')}` : ''}` : 'nothing');
+  return `${sel}: disabled=${!!el.disabled}, box ${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}, on top: ${name(top)}, reveal ${document.querySelector('#reveal').className || 'closed'}, modal ${document.querySelector('#modal').className || 'closed'}`;
+}, sel);
 const state = (page) => page.evaluate(() => {
   const g = window.__pw.game;
   return { coins: g.coins, spins: g.spins, time: g.time, ended: g.ended, loot: g.distinctAll(), stage: g.up.stage, auto: g.autoOn, melt: g.melt.left };
@@ -40,7 +55,7 @@ try {
   check(await page.isVisible('[data-act="play"]'), 'the title offers PLAY');
   check((await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight])).join('x') === '1280x720', 'the page fits 1280x720 with nothing to scroll');
   await page.click('[data-act="play"]');
-  await page.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: 5000 });
+  await page.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: T });
 
   // The bot lives in the page; it decides, the test clicks.
   await page.evaluate(async () => {
@@ -66,14 +81,16 @@ try {
     await once('3-reveal', true);
     // The first click may only skip the shake; the next one closes.
     for (let k = 0; k < 3 && (await page.evaluate(() => !!document.querySelector('#reveal.on'))); k++) {
-      await page.click('#reveal [data-act="close"]', { timeout: 4000 });
-      await page.waitForTimeout(30);
+      await page.click('#reveal [data-act="close"]', { timeout: T });
+      await frames(page);
     }
-    await page.waitForFunction(() => !document.querySelector('#reveal.on'), null, { timeout: 4000 });
+    await page.waitForFunction(() => !document.querySelector('#reveal.on'), null, { timeout: T });
     clicks.reveal++;
     return true;
   };
   let stuck = 0;
+  let sel = '';
+  const click = (what) => { sel = what; return page.click(what, { timeout: T }); };
   const started = Date.now();
   for (let i = 0; i < 200000; i++) {
     const a = await page.evaluate(() => window.__next(20));
@@ -83,34 +100,36 @@ try {
     if (!a) continue;
     const before = JSON.stringify(await page.evaluate(() => { const g = window.__pw.game; return [g.spins, g.autoOn, g.betIx, g.up, g.crates]; }));
     try {
-      if (a.type === 'spin') { await page.click('[data-act="spin"]', { timeout: 4000 }); clicks.spin++; }
-      else if (a.type === 'auto') { await page.click('[data-act="auto"]', { timeout: 4000 }); clicks.auto++; }
-      else if (a.type === 'bet') { await page.click('[data-act="bet-max"]', { timeout: 4000 }); clicks.bet++; }
-      else if (a.type === 'upgrade') { await page.click(`[data-up="${a.id}"]`, { timeout: 4000 }); clicks.upgrade++; }
+      if (a.type === 'spin') { await click('[data-act="spin"]'); clicks.spin++; }
+      else if (a.type === 'auto') { await click('[data-act="auto"]'); clicks.auto++; }
+      else if (a.type === 'bet') { await click('[data-act="bet-max"]'); clicks.bet++; }
+      else if (a.type === 'upgrade') { await click(`[data-up="${a.id}"]`); clicks.upgrade++; }
       else if (a.type === 'crate') {
-        await page.click(`[data-crate="${a.tier}"][data-n="${a.n}"]`, { timeout: 4000 });
+        await click(`[data-crate="${a.tier}"][data-n="${a.n}"]`);
         clicks.crate++;
-        await page.waitForTimeout(40); // the reveal opens on the next frame
+        await frames(page); // the reveal opens on the next frame
         // Close the first reveals by hand, then let only mythics pop up (as a player would set it).
         if (clicks.reveal < 4) await closeReveal();
         if (clicks.reveal === 4 && !shots.has('popups')) {
           shots.add('popups');
-          await page.click('[data-act="settings"]');
-          await page.waitForSelector('#modal.on [data-set="popups"][data-val="mythic"]', { timeout: 4000 });
+          await click('[data-act="settings"]');
+          await page.waitForSelector('#modal.on [data-set="popups"][data-val="mythic"]', { timeout: T });
           await once('6-settings', true);
-          await page.click('#modal.on [data-set="popups"][data-val="mythic"]');
-          await page.click('#modal.on [data-act="close"]');
+          await click('#modal.on [data-set="popups"][data-val="mythic"]');
+          await click('#modal.on [data-act="close"]');
           check(await page.evaluate(() => window.__pw.settings.popups === 'mythic'), 'the popups setting can be changed on the page');
         }
         await closeReveal(); // a mythic still pops
       }
     } catch (e) {
-      failures.push(`click failed for ${JSON.stringify(a)}: ${String(e).split('\n')[0]}`);
+      failures.push(`click failed for ${JSON.stringify(a)}: ${String(e).split('\n')[0]} (${await describe(page, sel).catch(() => sel)}; ${await pace(page).catch(() => '')})`);
+      await shot(page, 'failed-click').catch(() => {});
       break;
     }
     const after = JSON.stringify(await page.evaluate(() => { const g = window.__pw.game; return [g.spins, g.autoOn, g.betIx, g.up, g.crates]; }));
     stuck = after === before ? stuck + 1 : 0;
     if (stuck > 5) { failures.push(`a click did nothing: ${JSON.stringify(a)}`); break; }
+    if (i === 0) console.log(`smoke: at the start ${await pace(page)}`);
     if (s.auto && !shots.has('auto')) { // AUTO SPIN switched itself on when bought: switch it off and on again
       shots.add('auto');
       await page.click('[data-act="auto"]');
@@ -130,30 +149,30 @@ try {
   await closeReveal().catch(() => {});
   await page.waitForTimeout(600);
   const end = await state(page);
-  console.log(`smoke: ${Math.round(end.time / 60)} game minutes, ${end.spins} spins, ${JSON.stringify(clicks)}, ${Math.round((Date.now() - started) / 1000)} s`);
+  console.log(`smoke: ${Math.round(end.time / 60)} game minutes, ${end.spins} spins, ${JSON.stringify(clicks)}, ${Math.round((Date.now() - started) / 1000)} s; at the end ${await pace(page)}`);
   check(end.ended && end.loot === 78, 'the bot completes the collection by clicking the real page');
   check(clicks.spin > 20 && clicks.upgrade > 40 && clicks.crate > 150 && clicks.reveal >= 4 && clicks.auto === 2, 'it clicked SPIN, AUTO, upgrades, crates and the reveal');
   check(end.stage === 5, 'it built the OMEGA MACHINE');
-  await page.waitForSelector('#modal.on', { timeout: 5000 }).catch(() => {});
+  await page.waitForSelector('#modal.on', { timeout: T }).catch(() => {});
   await shot(page, '9-ending');
   check(await page.isVisible('#modal.on [data-act="close"]'), 'the ending shows and offers to keep playing');
   check((await page.textContent('#lootCount')).replace(/\s/g, '') === '78/78', 'the top bar counts 78/78 loot');
   check((await page.textContent('#coins')).trim().length > 1, 'the top bar shows the coins');
-  await page.click('#modal.on [data-act="close"]');
+  await page.click('#modal.on [data-act="close"]', { timeout: T });
   for (const [name, act] of [['10-loot', 'loot'], ['11-pays', 'pays'], ['12-stats', 'stats']]) {
     await page.click(`[data-act="${act}"]`);
-    await page.waitForSelector('#modal.on', { timeout: 4000 });
+    await page.waitForSelector('#modal.on', { timeout: T });
     await page.waitForTimeout(350);
     await shot(page, name);
     check(await page.isVisible('#modal.on [data-act="close"]'), `the ${act} page opens`);
     await page.click('#modal.on [data-act="close"]');
-    await page.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: 4000 });
+    await page.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: T });
   }
   // Play on after the ending: 10 crates at once and a few seconds of spins.
   await page.evaluate(() => { window.__pw.game.coins = 1e40; window.__pw.settings.popups = 'all'; window.__pw.advance(0.2); });
   if (await page.isVisible('[data-up="bulk"]:not([disabled])')) await page.click('[data-up="bulk"]');
-  await page.click('[data-crate="5"][data-n="10"]', { timeout: 4000 });
-  await page.waitForSelector('#reveal.on', { timeout: 4000 });
+  await page.click('[data-crate="5"][data-n="10"]', { timeout: T });
+  await page.waitForSelector('#reveal.on', { timeout: T });
   await page.waitForTimeout(1500);
   await shot(page, '13-ten-crates');
   await page.click('#reveal [data-act="close"]');
@@ -174,12 +193,12 @@ try {
   await p2.waitForSelector('body[data-ready="1"]', { timeout: 20000 });
   await p2.click('[data-act="play"]');
   await p2.keyboard.press('Space');
-  await p2.waitForFunction(() => window.__pw.game.spins >= 1 && !window.__pw.game.spin, null, { timeout: 15000 });
+  await p2.waitForFunction(() => window.__pw.game.spins >= 1 && !window.__pw.game.spin, null, { timeout: 60000 });
   check(true, 'Space pulls the lever and the spin ends in real time');
   await p2.evaluate(() => { const pw = window.__pw; pw.game.coins = 5000; pw.act({ type: 'upgrade', id: 'auto' }); pw.act({ type: 'crate', tier: 0, n: 1 }); });
-  await p2.waitForSelector('#reveal.on', { timeout: 4000 });
+  await p2.waitForSelector('#reveal.on', { timeout: T });
   await p2.keyboard.press('Escape');
-  await p2.waitForFunction(() => window.__pw.game.spins >= 4, null, { timeout: 20000 });
+  await p2.waitForFunction(() => window.__pw.game.spins >= 4, null, { timeout: 60000 });
   check(await p2.evaluate(() => window.__pw.game.autoOn), 'AUTO SPIN keeps the lever moving in real time');
   const saved = await p2.evaluate(() => { const pw = window.__pw; pw.save(); return { spins: pw.game.spins, loot: pw.game.distinctAll(), where: pw.saver.where }; });
   await p2.reload();
