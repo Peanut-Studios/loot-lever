@@ -66,7 +66,7 @@ const costs = async (page) => {
   }
   return out.join(', ');
 };
-const pace = (page) => page.evaluate(() => { const p = window.__pw.pace; return `${Math.round(p.ms)} ms a frame, ${p.work.toFixed(1)} ms of it script, ${p.lite ? 'lite page' : 'full page'}`; });
+const pace = (page) => page.evaluate(() => { const p = window.__pw.pace; return `${Math.round(p.ms)} ms a frame, ${p.work.toFixed(1)} ms of it script, ${p.still ? 'lite page with a still backdrop' : p.lite ? 'lite page' : 'full page'}`; });
 // Why a click could not land: the state of the button and what lies on top of it.
 const describe = (page, sel) => page.evaluate((sel) => {
   const el = document.querySelector(sel);

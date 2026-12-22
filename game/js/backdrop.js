@@ -98,6 +98,8 @@ export class Backdrop {
     this.gl = null;
     this.ctx2d = null;
     this.cssW = 1280; this.cssH = 720;
+    this.still = false;
+    this.shown = { big: 0, melt: 0 };
     this.initGL();
     if (!this.gl) this.ctx2d = canvas.getContext('2d');
     this.resize(this.cssW, this.cssH);
@@ -176,24 +178,43 @@ export class Backdrop {
     this.acc += dt;
   }
 
+  // A machine that cannot keep up even on the lite page (software WebGL takes a few tenths of a
+  // second for one of these frames): the swirl stands still and is only drawn again when the
+  // mood has clearly changed (a big win, a meltdown and back). Small wins do not move it.
+  setStill(on) {
+    this.still = !!on;
+    this.dirty = true;
+  }
+
+  // In still mode: has the mood moved far enough from the picture on the page?
+  moved() {
+    for (const k of ['big', 'melt']) {
+      const d = Math.abs(this.w[k] - this.shown[k]);
+      if (d >= 0.25 || (d > 0.02 && (this.w[k] < 0.02 || this.w[k] > 0.98))) return true;
+    }
+    return false;
+  }
+
   draw() {
-    if (this.acc < FRAME && !this.dirty) return;
+    if (this.still ? !this.dirty && !this.moved() : this.acc < FRAME && !this.dirty) return;
     this.acc = 0;
     this.dirty = false;
     const { gl, canvas } = this;
+    const win = this.still ? 0 : this.w.win;
+    this.shown = { big: this.w.big, melt: this.w.melt };
     if (gl) {
       gl.uniform1f(this.uT, this.phase);
       gl.uniform1f(this.uAspect, canvas.width / canvas.height);
-      gl.uniform3f(this.uMood, this.w.win, this.w.big, this.w.melt);
+      gl.uniform3f(this.uMood, win, this.w.big, this.w.melt);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    } else if (this.ctx2d) this.draw2d();
+    } else if (this.ctx2d) this.draw2d(win);
   }
 
   // No WebGL: a few big soft blobs that drift, in the same colours.
-  draw2d() {
+  draw2d(win = this.w.win) {
     const ctx = this.ctx2d;
     const W = this.canvas.width; const H = this.canvas.height;
-    const { win, big, melt } = this.w;
+    const { big, melt } = this.w;
     const t = this.phase;
     const lift = 1 + 0.3 * win + 0.1 * big;
     const mix = (a, b, k) => a + (b - a) * k;

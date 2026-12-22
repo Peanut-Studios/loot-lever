@@ -148,18 +148,22 @@ let last = performance.now();
 let mood = '';
 // Frames that drag (no GPU): style.css drops the glass blur and the big effects under body.lite.
 // Judged over two seconds of frames (or 45 frames, whichever comes first), so a machine that
-// only manages a frame or two a second is caught as well. `ms` and `work` are running averages
-// of the time between frames and of the script time in a frame (the smoke test prints them).
-const pace = { seen: 0, slow: 0, span: 0, lite: false, ms: 0, work: 0 };
+// only manages a frame or two a second is caught as well. If the lite page still drags (software
+// WebGL), the backdrop stops flowing too (`still`). `ms` and `work` are running averages of the
+// time between frames and of the script time in a frame (the smoke test prints them).
+const pace = { seen: 0, slow: 0, span: 0, lite: false, still: false, ms: 0, work: 0 };
 function watchPace(real) {
   if (document.hidden || real > 3) return; // a pause (hidden tab, a sleeping laptop) is not a slow frame
   pace.ms = pace.ms ? pace.ms * 0.9 + real * 100 : real * 1000;
-  if (pace.lite) return;
+  if (pace.still) return;
   pace.seen++;
   pace.span += real;
   if (real > 0.03) pace.slow++;
   if (pace.seen < 45 && pace.span < 2) return;
-  if (pace.seen >= 3 && pace.slow > pace.seen * 2 / 3) { pace.lite = true; document.body.classList.add('lite'); }
+  if (pace.seen >= 3) {
+    if (!pace.lite) { if (pace.slow > pace.seen * 2 / 3) { pace.lite = true; document.body.classList.add('lite'); } }
+    else if (pace.span / pace.seen > 0.08) { pace.still = true; backdrop.setStill(true); }
+  }
   pace.seen = 0; pace.slow = 0; pace.span = 0;
 }
 function frame(now) {
