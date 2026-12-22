@@ -1,8 +1,11 @@
 // Browser smoke test: serves the game and lets the playtest bot play a whole game through
 // real clicks on the real page (SPIN, the bet, upgrades, crates, the crate reveal), fails on
-// any script error, and saves screenshots. Game time is driven by the test (?manual=1) and
-// the test waits for frames, not for fixed times, so it does not depend on how fast the
-// machine renders (a build machine without a GPU can draw only a few frames a second).
+// any script error, and saves screenshots. Game time is driven by the test (?manual=1), so
+// it does not depend on how fast the machine renders: a build machine without a GPU draws
+// only two or three frames a second, and Playwright's own click waits for several frames
+// (it checks that the button stands still). The game's clicks are therefore `press`: the
+// same checks in one step, then a real mouse click, then `__pw.advance(0)` instead of
+// waiting for the next frame.
 // Run: node tests/smoke.mjs [dir]   (dir defaults to game/; verify.sh passes build/web)
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -26,9 +29,43 @@ const watch = (page) => {
 };
 const shot = (page, name) => page.screenshot({ path: `${OUT}/${name}.png` });
 const T = 20000; // how long a click or a wait may take on a slow machine
-// Waits for the page's next frame: events from a click go out there (the game's own frame
-// callback is queued before this one, so it has run by the time this resolves).
-const frames = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+// A real mouse click in the middle of a button, once it is on the page, enabled and has
+// nothing on top of it. Then the page sends out the click's events and refreshes.
+const press = async (page, sel) => {
+  const until = Date.now() + T;
+  for (;;) {
+    const at = await page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el || el.disabled) return null;
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) return null;
+      const x = r.left + r.width / 2; const y = r.top + r.height / 2;
+      const top = document.elementFromPoint(x, y);
+      return top && (top === el || el.contains(top)) ? [x, y] : null;
+    }, sel);
+    if (at) break;
+    if (Date.now() > until) throw new Error(`cannot click ${await describe(page, sel)}`);
+    await page.waitForTimeout(50);
+  }
+  await page.mouse.click(...await page.evaluate((sel) => { const r = document.querySelector(sel).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }, sel));
+  await page.evaluate(() => window.__pw.advance(0));
+};
+// How long a frame takes with parts of the page switched off (printed on a slow machine).
+const costs = async (page) => {
+  const out = [];
+  for (const [name, rule] of [['whole page', ''], ['without the backdrop', '#bg { display: none !important; }'], ['without the machine canvas', '#stage canvas { display: none !important; }'], ['without both', '#bg, #stage canvas { display: none !important; }'], ['without both and without animations', '#bg, #stage canvas { display: none !important; } *, *::before, *::after { animation: none !important; }']]) {
+    const tag = rule ? await page.addStyleTag({ content: rule }) : null;
+    const ms = await page.evaluate(() => new Promise((done) => {
+      let n = -1; let t0 = 0;
+      const f = (now) => { if (n < 0) t0 = now; n++; if (now - t0 > 2500 && n >= 3) done((now - t0) / n); else requestAnimationFrame(f); };
+      requestAnimationFrame(f);
+    }));
+    if (tag) await tag.evaluate((e) => e.remove());
+    out.push(`${name} ${Math.round(ms)} ms`);
+  }
+  return out.join(', ');
+};
 const pace = (page) => page.evaluate(() => { const p = window.__pw.pace; return `${Math.round(p.ms)} ms a frame, ${p.work.toFixed(1)} ms of it script, ${p.lite ? 'lite page' : 'full page'}`; });
 // Why a click could not land: the state of the button and what lies on top of it.
 const describe = (page, sel) => page.evaluate((sel) => {
@@ -81,8 +118,7 @@ try {
     await once('3-reveal', true);
     // The first click may only skip the shake; the next one closes.
     for (let k = 0; k < 3 && (await page.evaluate(() => !!document.querySelector('#reveal.on'))); k++) {
-      await page.click('#reveal [data-act="close"]', { timeout: T });
-      await frames(page);
+      await press(page, '#reveal [data-act="close"]');
     }
     await page.waitForFunction(() => !document.querySelector('#reveal.on'), null, { timeout: T });
     clicks.reveal++;
@@ -90,7 +126,7 @@ try {
   };
   let stuck = 0;
   let sel = '';
-  const click = (what) => { sel = what; return page.click(what, { timeout: T }); };
+  const click = (what) => { sel = what; return press(page, what); };
   const started = Date.now();
   for (let i = 0; i < 200000; i++) {
     const a = await page.evaluate(() => window.__next(20));
@@ -107,7 +143,6 @@ try {
       else if (a.type === 'crate') {
         await click(`[data-crate="${a.tier}"][data-n="${a.n}"]`);
         clicks.crate++;
-        await frames(page); // the reveal opens on the next frame
         // Close the first reveals by hand, then let only mythics pop up (as a player would set it).
         if (clicks.reveal < 4) await closeReveal();
         if (clicks.reveal === 4 && !shots.has('popups')) {
@@ -129,7 +164,10 @@ try {
     const after = JSON.stringify(await page.evaluate(() => { const g = window.__pw.game; return [g.spins, g.autoOn, g.betIx, g.up, g.crates]; }));
     stuck = after === before ? stuck + 1 : 0;
     if (stuck > 5) { failures.push(`a click did nothing: ${JSON.stringify(a)}`); break; }
-    if (i === 0) console.log(`smoke: at the start ${await pace(page)}`);
+    if (i === 0) {
+      console.log(`smoke: at the start ${await pace(page)}`);
+      if (await page.evaluate(() => window.__pw.pace.ms > 100)) console.log(`smoke: slow frames here: ${await costs(page)}`);
+    }
     if (s.auto && !shots.has('auto')) { // AUTO SPIN switched itself on when bought: switch it off and on again
       shots.add('auto');
       await page.click('[data-act="auto"]');

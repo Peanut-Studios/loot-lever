@@ -164,9 +164,11 @@ function watchPace(real) {
 }
 function frame(now) {
   watchPace((now - last) / 1000);
-  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+  const real = Math.max(0, (now - last) / 1000);
+  const dt = Math.min(0.1, real);
   last = now;
-  if (!MANUAL && started) game.step(dt);
+  // Game time keeps up with the clock on a slow machine too: up to a second a frame, in slices.
+  if (!MANUAL && started) for (let left = Math.min(1, real); left > 1e-9; left -= 0.1) game.step(Math.min(0.1, left));
   deliver(game.events.splice(0));
   scene.update(dt);
   backdrop.update(dt);
@@ -253,7 +255,9 @@ window.__pw = {
   get game() { return game; },
   settings, scene, ui, audio, saver, pace,
   // Moves game time by `sec` in slices of at most 0.1 s; each slice's events go out as in a frame.
+  // `advance(0)` only sends out what is waiting and refreshes the page, without waiting for a frame.
   advance(sec) {
+    deliver(game.events.splice(0)); // what a click left waiting for the next frame
     let left = sec;
     while (left > 1e-9) {
       const dt = Math.min(0.1, left);
