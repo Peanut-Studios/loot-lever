@@ -232,6 +232,25 @@ section('drawing between two steps');
   g.unblend();
   check(snap(g) === before, 'unblend puts everything back to the bit');
   g.blend(1); check(snap(g) === before, 'at a whole step nothing is blended'); g.unblend();
+  // A frame that ends right on a step: the page asks for the very start of the next one (k = 0, or a hair
+  // under it), and gets where everything was, not a jump of a whole step.
+  g.blend(-1e-9); check(g.claw.x === was.x && g.claw.z === was.z, 'a hair before a step the claw is drawn where it was'); g.unblend();
+  check(snap(g) === before, 'and put back');
+  {
+    // frames of 12.5 ms: every fourth one ends exactly on a step (3 steps are 50 ms), and the claw must
+    // be drawn 12.5 ms further each time, never a whole step ahead
+    const f = new Game(5); f.steer(1, 0);
+    for (let i = 0; i < 60; i++) f.step(RULES.dt);
+    f.acc = 0;
+    let worst = 0; let last = null; const top = f.claw.vx;
+    for (let i = 0; i < 400; i++) {
+      f.step(0.0125);
+      f.blend(f.acc / RULES.dt); const x = f.claw.x; f.unblend();
+      if (last !== null && f.claw.vx === top && x < 2.3) worst = Math.max(worst, Math.abs((x - last) / 0.0125 - top) / top);
+      last = x;
+    }
+    check(top > 2 && worst < 1e-6, `frames that end right on a step draw the claw evenly (the worst is ${(worst * 100).toFixed(4)}% off its speed)`);
+  }
   // a falling, turning prize: between its two places, the turn still of length 1
   const h = at(0, 3);
   h.spawn(h.pit.bodies[0].id, 'crate');
