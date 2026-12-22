@@ -552,7 +552,70 @@ export class Game {
     while (this.acc >= RULES.dt - 1e-9 && guard++ < 600) { this.acc -= RULES.dt; this.tick(RULES.dt); }
   }
 
+  // ---------------------------------------------------------------- drawing between two steps
+  // The rules move in steps of RULES.dt, a screen shows frames at its own rate (60, 75, 144 a second...).
+  // Drawn as they are, the claw and the prizes would stand still on some frames and jump two steps on
+  // others. So every step remembers where everything was (`was`), and the page draws them `k` of the
+  // way from there to where they are now (k = game.acc / RULES.dt, the share of the next step that has
+  // passed): blend(k), draw, unblend(). Nothing else may run in between; the rules never read `was`.
+  remember() {
+    const c = this.claw;
+    const w = c.was || (c.was = {});
+    w.x = c.x; w.y = c.y; w.z = c.z; w.sx = c.sx; w.sz = c.sz; w.open = c.open;
+    for (const b of this.pit.bodies) {
+      const m = b.was || (b.was = new Float64Array(8));
+      m[0] = b.x; m[1] = b.y; m[2] = b.z; m[3] = b.q[0]; m[4] = b.q[1]; m[5] = b.q[2]; m[6] = b.q[3]; m[7] = b.squash;
+    }
+  }
+
+  blend(k) {
+    this.blended = false;
+    if (!(k >= 0 && k < 1)) return;
+    this.blended = true;
+    const c = this.claw; const w = c.was;
+    // (a jump of more than 0.5 m in one step is not a move: a new machine, a load)
+    if (w && Math.abs(c.x - w.x) + Math.abs(c.y - w.y) + Math.abs(c.z - w.z) < 0.5) {
+      const n = c.now || (c.now = {});
+      n.x = c.x; n.y = c.y; n.z = c.z; n.sx = c.sx; n.sz = c.sz; n.open = c.open;
+      c.x = w.x + (c.x - w.x) * k; c.y = w.y + (c.y - w.y) * k; c.z = w.z + (c.z - w.z) * k;
+      c.sx = w.sx + (c.sx - w.sx) * k; c.sz = w.sz + (c.sz - w.sz) * k; c.open = w.open + (c.open - w.open) * k;
+      c.mixed = true;
+    } else c.mixed = false;
+    for (const b of this.pit.bodies) {
+      const m = b.was; const q = b.q;
+      b.mixed = false;
+      if (!m) continue; // made in this step: it has no before
+      if (m[0] === b.x && m[1] === b.y && m[2] === b.z && m[3] === q[0] && m[4] === q[1] && m[5] === q[2] && m[6] === q[3] && m[7] === b.squash) continue;
+      if (Math.abs(b.x - m[0]) + Math.abs(b.y - m[1]) + Math.abs(b.z - m[2]) >= 0.5) continue;
+      const n = b.now || (b.now = new Float64Array(8));
+      n[0] = b.x; n[1] = b.y; n[2] = b.z; n[3] = q[0]; n[4] = q[1]; n[5] = q[2]; n[6] = q[3]; n[7] = b.squash;
+      b.x = m[0] + (b.x - m[0]) * k; b.y = m[1] + (b.y - m[1]) * k; b.z = m[2] + (b.z - m[2]) * k;
+      b.squash = m[7] + (b.squash - m[7]) * k;
+      // the short way round between the two turns, then back to length 1
+      const sign = m[3] * q[0] + m[4] * q[1] + m[5] * q[2] + m[6] * q[3] < 0 ? -1 : 1;
+      const qx = m[3] + (sign * q[0] - m[3]) * k; const qy = m[4] + (sign * q[1] - m[4]) * k;
+      const qz = m[5] + (sign * q[2] - m[5]) * k; const qw = m[6] + (sign * q[3] - m[6]) * k;
+      const len = Math.hypot(qx, qy, qz, qw) || 1;
+      q[0] = qx / len; q[1] = qy / len; q[2] = qz / len; q[3] = qw / len;
+      b.mixed = true;
+    }
+  }
+
+  unblend() {
+    if (!this.blended) return;
+    this.blended = false;
+    const c = this.claw;
+    if (c.mixed) { const n = c.now; c.x = n.x; c.y = n.y; c.z = n.z; c.sx = n.sx; c.sz = n.sz; c.open = n.open; c.mixed = false; }
+    for (const b of this.pit.bodies) {
+      if (!b.mixed) continue;
+      const n = b.now; const q = b.q;
+      b.x = n[0]; b.y = n[1]; b.z = n[2]; q[0] = n[3]; q[1] = n[4]; q[2] = n[5]; q[3] = n[6]; b.squash = n[7];
+      b.mixed = false;
+    }
+  }
+
   tick(dt) {
+    this.remember();
     this.time += dt;
     this.idle += dt;
     const c = this.claw;

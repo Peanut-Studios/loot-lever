@@ -17,7 +17,8 @@ This repo is one small game made from the studio web template (`MiBingy/web-game
 - Progress is saved in `localStorage` and IndexedDB (`save.js`, `SAVE_KEY`). Never break old saves: `Game.fromJSON` repairs missing fields, so add new state with a default there.
 
 ## Runs light (z's PC fans went loud on the slot machine and the pachinko game)
-- One WebGL canvas (the machine), opaque, no post-processing. The scene draws only when something on it changed and at most 60 times a second (30 as a setting); the pixel ratio is capped at 1.5.
+- One WebGL canvas (the machine), opaque, no post-processing. The scene draws only when something on it changed, and an even share of the screen's frames: 60 to 100 a second (every frame up to 100 Hz, every second one at 120 to 165 Hz; about 30 as a setting). Never cap frames by the clock: that made an uneven 48 a second on a 144 Hz screen, and z found it laggy. The pixel ratio is capped at 1.5.
+- The rules move in sixtieths of a second and the screen at its own rate, so the page draws the claw and the prizes between two steps (`game.blend`, `game.unblend` in `main.js`). Keep that: anything the rules move must be blended, or it stutters on fast screens. The smoke test has a 144 Hz page for it.
 - No `backdrop-filter`, no animated full-page backdrop, no CSS animation that runs forever on a big element.
 - The smoke test prints draw calls, triangles and frame times. Look at them after a scene change.
 

@@ -21,6 +21,7 @@ export class UI {
     this.game = game;
     this.actions = actions;
     this.settings = settings;
+    this.view = view || null;
     this.audio = audio || { ui() {}, reveal() {}, play() {} };
     for (const r of RARITIES) document.documentElement.style.setProperty(`--r-${r.id}`, r.color);
     this.el = { coins: $('#coins'), chipCoins: $('#chipCoins'), rate: $('#rate'), loot: $('#lootCount'), chipLoot: $('#chipLoot'), muteIco: $('#muteIco'), modal: $('#modal'), card: $('#modalCard') };
@@ -315,7 +316,7 @@ export class UI {
       case 'loot': this.toggleModal('loot', () => collectionModal(this.game)); break;
       case 'odds': this.toggleModal('odds', () => oddsModal(this.game)); break;
       case 'stats': this.toggleModal('stats', () => statsModal(this.game)); break;
-      case 'settings': this.toggleModal('settings', () => settingsModal(this.settings)); break;
+      case 'settings': this.toggleModal('settings', () => settingsModal(this.settings, this.view)); break;
       default:
     }
   }

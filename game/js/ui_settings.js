@@ -3,7 +3,18 @@ import { $, text, pop, sprite } from './ui_dom.js';
 
 const RESET_WORDS = ['RESET GAME', 'SURE? CLICK AGAIN', 'REALLY WIPE IT ALL?'];
 
-export function settingsModal(s) {
+// What the frame rate comes to on this screen, and what draws the machine. A browser that draws without
+// the graphics card is the usual reason for a slow, hot game, so that gets said in plain words.
+export function screenNote(view) {
+  const sc = view && view.screen ? view.screen() : null;
+  if (!sc) return '';
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const rate = `Your screen shows ${sc.hz} frames a second. The machine draws ${sc.fps} of them while something moves, and none while it rests.`;
+  if (sc.software) return `${rate} <b class="warn">Your browser is drawing without your graphics card (${esc(sc.name)}), so the game runs slow and hot. Turn on hardware acceleration in the browser's settings.</b>`;
+  return sc.name ? `${rate} Drawn by ${esc(sc.name)}.` : rate;
+}
+
+export function settingsModal(s, view) {
   const toggle = (key, on, label) => `<button class="toggle${on ? ' on' : ''}" data-set="${key}" aria-label="${label}"><i></i></button>`;
   const seg = (key, now, opts) => `<div class="seg">${opts.map(([v, l]) => `<button class="${String(now) === String(v) ? 'on' : ''}" data-set="${key}" data-val="${v}">${l}</button>`).join('')}</div>`;
   return {
@@ -16,7 +27,8 @@ export function settingsModal(s) {
       + '<p class="set-hint">Which new prizes get the big card. The others get a small notice.</p>'
       + `<div class="set-row"><label>NOTICES</label>${toggle('notices', s.notices, 'Notices')}<span class="set-side">Small notes for new prizes, level ups and lucky drops.</span></div>`
       + `<div class="set-row"><label>CLICK TO DROP</label>${toggle('clickDrop', s.clickDrop, 'Click to drop')}<span class="set-side">A click in the machine sends the claw there and drops it. Off: it only moves, and DROP drops.</span></div>`
-      + `<div class="set-row"><label>FRAME RATE</label>${seg('fps', s.fps, [[60, '60'], [30, '30']])}<span class="set-side">30 is easier on a warm laptop.</span></div>`
+      + `<div class="set-row"><label>FRAME RATE</label>${seg('fps', s.fps, [[60, 'SMOOTH'], [30, '30']])}<span class="set-side">30 is easier on a warm laptop.</span></div>`
+      + `<p class="set-hint" id="screenNote">${screenNote(view)}</p>`
       + '</div>'
       + `<div class="set-save"><h3>${sprite('ic_save')}SAVE CODE</h3>`
       + '<p class="set-hint">The game saves by itself. A save code moves your game to another browser.</p>'
@@ -36,6 +48,7 @@ export function onSetting(ui, t) {
   if (key === 'popups' || key === 'fps') {
     ui.actions.setSetting(key, key === 'fps' ? Number(t.dataset.val) : t.dataset.val);
     for (const b of t.parentElement.children) b.classList.toggle('on', String(s[key]) === b.dataset.val);
+    if (key === 'fps' && $('#screenNote')) $('#screenNote').innerHTML = screenNote(ui.view);
   } else if (key === 'sound') {
     ui.actions.setSetting('muted', !s.muted);
     t.classList.toggle('on', !s.muted);

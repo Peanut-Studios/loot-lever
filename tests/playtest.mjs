@@ -214,6 +214,51 @@ section('the claw');
   check(u.swayGain() > 0, 'even a maxed cable still swings a little');
 }
 
+section('drawing between two steps');
+{
+  // The page draws the claw and the prizes between two physics steps (blend, draw, unblend).
+  const snap = (g) => JSON.stringify([g.claw.x, g.claw.y, g.claw.z, g.claw.sx, g.claw.sz, g.claw.open, g.pit.bodies.map((b) => [b.x, b.y, b.z, ...b.q, b.squash])]);
+  const g = new Game(5);
+  g.blend(0.5); g.unblend();
+  check(snap(g) === snap(new Game(5)), 'blending before the first step changes nothing');
+  g.steer(1, -0.4);
+  for (let i = 0; i < 12; i++) g.step(RULES.dt);
+  const was = { x: g.claw.was.x, z: g.claw.was.z }; const now = { x: g.claw.x, z: g.claw.z };
+  check(now.x - was.x > 0.005, `the claw moves in a step (${((now.x - was.x) * 1000).toFixed(1)} mm)`);
+  const before = snap(g);
+  g.blend(0.25);
+  check(near(g.claw.x, was.x + (now.x - was.x) * 0.25, 1e-12) && near(g.claw.z, was.z + (now.z - was.z) * 0.25, 1e-12), 'a quarter of a step later the claw is drawn a quarter of the way');
+  check(near(g.headX(), g.claw.x + g.claw.sx, 1e-12), 'and its head with it');
+  g.unblend();
+  check(snap(g) === before, 'unblend puts everything back to the bit');
+  g.blend(1); check(snap(g) === before, 'at a whole step nothing is blended'); g.unblend();
+  // a falling, turning prize: between its two places, the turn still of length 1
+  const h = at(0, 3);
+  h.spawn(h.pit.bodies[0].id, 'crate');
+  let moving = null;
+  for (let i = 0; i < 40 && !moving; i++) { h.step(RULES.dt); moving = h.pit.bodies.find((b) => b.was && Math.abs(b.y - b.was[1]) > 0.01) || null; }
+  check(!!moving, 'a prize from a crate falls');
+  if (moving) {
+    const y1 = moving.y; const y0 = moving.was[1]; const keep = snap(h);
+    h.blend(0.5);
+    check(near(moving.y, (y0 + y1) / 2, 1e-12), 'halfway through the step it is drawn halfway down');
+    check(near(Math.hypot(...moving.q), 1, 1e-9), 'and its turn is a clean one');
+    h.unblend();
+    check(snap(h) === keep, 'and it is put back to the bit');
+  }
+  // a machine change is a jump, not a move: nothing slides across the box
+  const j = at(0, 2); j.steer(1, 0); for (let i = 0; i < 90; i++) j.step(RULES.dt);
+  j.up.machine = 1; j.setMachine(1, true); const cx = j.claw.x;
+  j.blend(0.5); check(j.claw.x === cx, 'after a machine change the claw is drawn where it is'); j.unblend();
+  // drawing must not change the game: the same game with a blend in every step
+  const a = new Game(9); const b2 = new Game(9); const botA = new Bot(); const botB = new Bot();
+  for (let i = 0; i < 60 * 60; i++) {
+    if (i % 20 === 0) { act(a, botA.decide(a)); act(b2, botB.decide(b2)); }
+    a.step(RULES.dt); b2.step(RULES.dt * 0.4); b2.blend(b2.acc / RULES.dt); b2.unblend(); b2.step(RULES.dt * 0.6); b2.blend(0.7); b2.unblend();
+  }
+  check(a.count === b2.count && a.coins === b2.coins && snap(a) === snap(b2), `a minute of play is the same game with and without blending (${a.count} prizes won)`);
+}
+
 // ---------------------------------------------------------------- AUTO CLAW
 section('AUTO CLAW');
 {

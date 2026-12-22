@@ -83,9 +83,11 @@ export class Scene {
   sync(game)                     // after a load or a machine change: rebuild what is in the pit, restyle the cabinet
   handle(events, game)           // effects for this frame's events
   update(dt, game)               // read game.pit.bodies and game.claw, move the meshes, age the effects
-  draw()                         // render, but only when something on screen changed, and at most `fps` times a second
+  draw()                         // called once for every frame of the screen: renders when something changed, an even share of those frames (see setFps)
   setView('front' | 'top')       // the camera: through the glass, or looking straight down (a short glide between them)
-  setFps(60 | 30)                // the frame cap
+  setFps(60 | 30)                // 60: every frame of a screen up to 100 Hz, every second one at 120 to 165 Hz, every third at 240 Hz (60 to 100 a second); 30: the nearest whole share to 30
+  setRate(hz)                    // the screen's rate, measured by main.js from the gaps between frames; `every` is the share that follows from it
+  gpu()                          // { name, software }: what draws the machine as the browser names it, and whether it is the processor (no graphics card)
   setLite(on)                    // frames are slow: drop shadows, extra lights and most particles
   pick(clientX, clientY)         // { x, z } where a click points inside the machine (metres, clamped to the box), or null
   prizeAt(clientX, clientY)      // the body under the pointer ({ uid, id, ... } from game.pit.bodies), or null
@@ -101,7 +103,8 @@ export class Scene {
 Running light is a feature here (the player's PC fans went loud on the last two games). The rules of the scene:
 - One WebGL canvas for the whole page, opaque. No post-processing, no render targets besides one shadow map (1024, updated only on frames that draw; off in lite mode).
 - `draw()` does nothing when nothing changed: no body awake, the claw at rest, no effect alive, the camera still, no resize. An idle machine costs nothing.
-- At most `fps` frames a second (60 by default), also on a 144 Hz screen.
+- 60 to 100 frames a second, evenly spaced, on any screen: `draw()` counts the screen's frames and renders every `every`-th. Never a cap by the clock (16.7 ms after the last frame): that is 48 uneven frames a second on a 144 Hz screen and 37 on a 75 Hz one.
+- The rules move in steps of `RULES.dt` (a sixtieth of a second). Before `scene.update`, `main.js` calls `game.blend(game.acc / RULES.dt)`: the claw and every body are moved to where they are between the last two steps, and `game.unblend()` puts them back right after. The scene just reads `game.claw` and `game.pit.bodies` as always. Without it the claw stands still on some frames of a fast screen and jumps on others.
 - Everything static in the cabinet is merged into a few meshes. A plush is at most 3 draw calls. Aim for under 150 draw calls and 400K triangles with a full machine.
 - Idle animation (blinking marquee bulbs and the like) must not keep the scene drawing: tie it to the game (FEVER, a win), not to the clock.
 
@@ -133,7 +136,7 @@ export class UI {
   showTitle(), showOffline({ coins, seconds }), isBlocking(), dismiss()   // isBlocking: a modal that should pause input is open
 }
 ```
-`view` (given by `main.js`, backed by the scene): `project(x, y, z)` → client pixels or `null`, `prizeAt(clientX, clientY)` → body or `null`. The UI uses them for the "+coins" pop-ups over the chute and the tooltip of the prize under the pointer.
+`view` (given by `main.js`, backed by the scene): `project(x, y, z)` → client pixels or `null`, `prizeAt(clientX, clientY)` → body or `null`, `screen()` → `{ hz, fps, name, software }` (the screen's rate, the frames a second the machine draws on it, what draws them: the settings show it under FRAME RATE, with a warning when the browser draws without the graphics card). The UI uses them for the "+coins" pop-ups over the chute and the tooltip of the prize under the pointer.
 
 `actions` (given by `main.js`): `aim(x, z)`, `drop()`, `toggleAuto()`, `buy(upgradeId)`, `crate(n)`, `machine(ix)`, `view(v?)` (toggle or set the camera), `setSetting(key, value)`, `exportSave()`, `importSave(code)`, `reset()`. The UI never changes the game itself.
 

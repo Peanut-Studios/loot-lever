@@ -1,6 +1,7 @@
 // Loot Lever wiring: the frame loop, input, saving and window.__pw. The only module that knows all the others.
 // docs/ARCHITECTURE.md is the contract.
 import { Game } from './logic.js';
+import { RULES } from './data.js';
 import { Saver, exportCode, importCode } from './save.js';
 import { Scene } from './scene.js';
 import { audio } from './audio.js';
@@ -122,7 +123,12 @@ const actions = {
   },
 };
 
-const view = { project: (x, y, z) => scene.project(x, y, z), prizeAt: (cx, cy) => scene.prizeAt(cx, cy) };
+const view = {
+  project: (x, y, z) => scene.project(x, y, z),
+  prizeAt: (cx, cy) => scene.prizeAt(cx, cy),
+  // For the settings: the screen's rate, how many frames a second the machine draws on it, and what draws them.
+  screen: () => ({ hz: Math.round(display.hz), fps: Math.round(display.hz / scene.every), ...scene.gpu() }),
+};
 const ui = new UI({ game, actions, settings, audio, view });
 applySound();
 
@@ -167,15 +173,35 @@ function watchPace(real) {
   if (pace.seen >= 3 && pace.slow > pace.seen * 2 / 3) { pace.lite = true; document.body.classList.add('lite'); scene.setLite(true); }
   pace.seen = 0; pace.slow = 0; pace.span = 0;
 }
+// How fast the screen offers frames: the middle half of the last 60 gaps between two of them (a few late
+// or early frames do not count). The scene needs it to spread its frames evenly.
+const gaps = [];
+const display = { hz: 60 };
+function watchScreen(real) {
+  if (document.hidden || real < 0.002 || real > 0.1) return;
+  gaps.push(real);
+  if (gaps.length < 60) return;
+  gaps.sort((a, b) => a - b);
+  let sum = 0;
+  for (let i = 15; i < 45; i++) sum += gaps[i];
+  display.hz = 30 / sum;
+  gaps.length = 0;
+  scene.setRate(display.hz);
+}
 function frame(now) {
   const real = Math.max(0, (now - last) / 1000);
   watchPace(real);
+  watchScreen(real);
   const dt = Math.min(0.1, real);
   last = now;
   // Game time keeps up with the clock on a slow machine too: up to half a second a frame.
   if (!MANUAL && started) game.step(Math.min(0.5, real));
   deliver(game.events.splice(0));
+  // The rules move in sixtieths of a second; the scene draws the claw and the prizes where they are
+  // between two steps (game.blend), so they move evenly on a screen of any rate.
+  game.blend(MANUAL || !started ? 1 : game.acc / RULES.dt);
   scene.update(dt, game);
+  game.unblend();
   audio.frame(game, dt);
   ui.update(dt, game);
   scene.draw(); // the scene itself skips the frame when nothing on it changed
