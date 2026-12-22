@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#2a2238}canvas{display:block}</style></head>
+<body><canvas id="c"></canvas>
+<script type="module">
+// Renders plush prizes for looking at them: tools/plush_sheet.mjs (contact sheets) and tools/prize_icons.mjs (icons) drive this page.
+import { THREE, makePlush, plushGeometry } from '../game/js/plush.js';
+import { PRIZES, MACHINES, RARITY_BY_ID, prizeR } from '../game/js/data.js';
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+const scene = new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a7aa8, 1.25));
+const sun = new THREE.DirectionalLight(0xffffff, 2.3); sun.position.set(2.5, 4, 5); scene.add(sun);
+const back = new THREE.DirectionalLight(0xff9de0, 0.9); back.position.set(-3, 2, -4); scene.add(back);
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 50);
+let mesh = null;
+
+// One plush filling a square picture. yaw and pitch in degrees.
+function shot(id, size, yaw = -22, pitch = 14, clear = null) {
+  renderer.setPixelRatio(1);
+  renderer.setSize(size, size, false);
+  canvas.style.width = canvas.style.height = `${size}px`;
+  renderer.setClearColor(clear || 0x000000, clear ? 1 : 0);
+  if (mesh) scene.remove(mesh);
+  mesh = makePlush(id); scene.add(mesh);
+  const g = mesh.geometry; g.computeBoundingSphere();
+  const c = g.boundingSphere.center; const r = Math.max(1.05, g.boundingSphere.radius) * 1.04;
+  cam.left = -r; cam.right = r; cam.top = r; cam.bottom = -r; cam.updateProjectionMatrix();
+  const y = yaw * Math.PI / 180; const p = pitch * Math.PI / 180;
+  cam.position.set(c.x + Math.sin(y) * Math.cos(p) * 10, c.y + Math.sin(p) * 10, c.z + Math.cos(y) * Math.cos(p) * 10);
+  cam.lookAt(c);
+  renderer.render(scene, cam);
+  return canvas.toDataURL('image/png');
+}
+window.shot = shot;
+window.info = (id) => ({ triangles: plushGeometry(id).triangles, finish: plushGeometry(id).finish });
+window.list = (machine) => PRIZES.filter((p) => !machine || p.machine === machine).map((p) => ({ id: p.id, name: p.name, rarity: p.rarity, hint: p.hint, machine: p.machine }));
+document.body.dataset.ready = '1';
+</script></body></html>
