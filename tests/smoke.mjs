@@ -256,6 +256,32 @@ try {
   }
   check(idle, `an idle machine draws nothing (${frames} frames in the last 1.5 s)`);
   console.log(`smoke: in real time ${await pace(p2)}`);
+  // The frame cap counts the screen's frames: an even share of them on any screen (drawing is swapped for a counter).
+  const cap = await p2.evaluate(() => {
+    const s = window.__pw.scene; const out = {};
+    const real = s.render; const hz0 = s.hz; const fps0 = s.fps;
+    s.render = function fake() { this.dirty = false; this.frames++; };
+    for (const hz of [60, 75, 100, 120, 144, 165, 240]) {
+      for (const fps of [60, 30]) {
+        s.setRate(hz); s.setFps(fps);
+        const f0 = s.frames; const gaps = new Set(); let lastDrawn = -1;
+        for (let i = 0; i < hz; i++) { s.dirty = true; const f = s.frames; s.draw(); if (s.frames !== f) { if (lastDrawn >= 0) gaps.add(i - lastDrawn); lastDrawn = i; } }
+        out[`${hz}/${fps}`] = { frames: s.frames - f0, even: gaps.size <= 1 };
+      }
+    }
+    s.setRate(hz0); s.setFps(fps0); s.render = real; s.dirty = true;
+    return out;
+  });
+  const capBad = Object.entries(cap).filter(([k, v]) => { const [hz, fps] = k.split('/').map(Number); return !v.even || v.frames > hz || (fps === 60 ? v.frames < 59 || v.frames > 101 : v.frames < 24 || v.frames > 34); });
+  check(capBad.length === 0, `frames are spread evenly on any screen (${Object.entries(cap).filter(([k]) => k.endsWith('/60')).map(([k, v]) => `${k.split('/')[0]} Hz: ${v.frames}`).join(', ')})${capBad.length ? `; wrong: ${capBad.map(([k, v]) => `${k} drew ${v.frames}`).join(', ')}` : ''}`);
+  await p2.click('[data-act="settings"]');
+  await p2.waitForSelector('#modal.on #screenNote', { timeout: T });
+  const note = await p2.evaluate(() => ({ text: document.querySelector('#screenNote').textContent, warn: !!document.querySelector('#screenNote .warn'), software: window.__pw.scene.gpu().software }));
+  check(/Your screen shows \d+ frames a second\. The machine draws \d+ of them/.test(note.text) && note.warn === note.software, `the settings tell the screen's rate and what draws the machine ("${note.text.slice(0, 150)}")`);
+  await p2.waitForTimeout(350);
+  await shot(p2, '19-settings');
+  await p2.click('#modal.on [data-act="close"]');
+  await p2.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: T });
   await p2.evaluate(() => { const pw = window.__pw; pw.game.coins = 5000; pw.game.up.grip = 4; pw.act({ type: 'upgrade', id: 'auto' }); });
   const wonBefore = await p2.evaluate(() => window.__pw.game.stats.won);
   await p2.waitForFunction((n) => window.__pw.game.stats.won > n, wonBefore, { timeout: 180000 });
@@ -267,6 +293,48 @@ try {
   check(back.won >= saved.won && back.loot === saved.loot && back.auto === 1, `progress is saved and loaded (${saved.where})`);
   check((await p2.textContent('[data-act="play"]')).includes('CONTINUE'), 'a saved game offers CONTINUE');
   await ctx.close();
+
+  // ------------------------------------------------------------ a 144 Hz screen
+  // The rules move 60 times a second, this screen shows 144 frames: the claw must still move evenly, and
+  // the scene must draw every second frame. (The page's frames come from a timer here, one every 7 ms.)
+  const ctx3 = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const p3 = await ctx3.newPage();
+  watch(p3);
+  await p3.addInitScript(() => {
+    window.requestAnimationFrame = (cb) => setTimeout(() => { const now = performance.now(); window.__now = now; cb(now); }, 7); // (timers count whole milliseconds: 7 ms is 143 frames a second)
+  });
+  await p3.goto(`${base}?fresh=1&mute=1&seed=7`);
+  await p3.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
+  await p3.click('[data-act="play"]');
+  await p3.waitForFunction(() => !document.querySelector('#modal.on'), null, { timeout: T });
+  await p3.evaluate(() => {
+    const pw = window.__pw; const sc = pw.scene;
+    sc.still(true); // only the places the scene would draw are read
+    const log = window.__moves = [];
+    const real = sc.update;
+    sc.update = function watched(...a) { const r = real.apply(this, a); log.push([window.__now, this.claw.carriage.position.x, pw.game.claw.vx]); return r; };
+  });
+  await p3.waitForTimeout(700);
+  await p3.keyboard.down('ArrowRight');
+  await p3.waitForTimeout(1100);
+  await p3.keyboard.up('ArrowRight');
+  const even = await p3.evaluate(() => {
+    const log = window.__moves;
+    const top = Math.max(...log.map((m) => m[2]));
+    const speeds = [];
+    // frames between two samples at full speed (the steps before them were at full speed too)
+    for (let i = 3; i < log.length; i++) {
+      if (log[i][2] < top - 1e-9 || log[i - 1][2] < top - 1e-9 || log[i - 2][2] < top - 1e-9 || log[i - 3][2] < top - 1e-9) continue;
+      const dt = (log[i][0] - log[i - 1][0]) / 1000;
+      if (dt > 0 && dt < 0.4) speeds.push((log[i][1] - log[i - 1][1]) / dt);
+    }
+    const worst = speeds.reduce((w, v) => Math.max(w, Math.abs(v - top) / top), 0);
+    const sc = window.__pw.scene;
+    return { n: speeds.length, top, worst, hz: sc.hz, every: sc.every };
+  });
+  check(even.n >= 20 && even.worst < 0.03, `on a 144 Hz screen the claw moves evenly from frame to frame (${even.n} frames at ${even.top.toFixed(2)} m/s, the worst is ${(even.worst * 100).toFixed(1)}% off)`);
+  check(even.hz > 100 && even.hz < 150 && even.every === 2, `the page measures that screen (${even.hz.toFixed(0)} Hz) and draws every second frame`);
+  await ctx3.close();
 } catch (e) {
   failures.push(String(e));
   console.log(`FAIL ${e}`);

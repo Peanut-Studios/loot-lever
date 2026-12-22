@@ -108,7 +108,7 @@ export class Scene {
     this.view = 'front'; this.blend = 0; this.blendTo = 0; // 0 = front, 1 = top
     this.poses = null;
     this.pads = { front: VIEWS.front.pad, top: VIEWS.top.pad };
-    this.fps = 60; this.nextAt = 0; this.lastAt = -1e9;
+    this.fps = 60; this.hz = 60; this.every = 1; this.ticks = 0; this.lastTick = -1e9;
     this.dirty = true; this.frozen = false; this.quiet = true;
     this.frames = 0; this.last = { calls: 0, triangles: 0 };
     this.ro = new THREE.Vector3(); this.rd = new THREE.Vector3(); this.v = new THREE.Vector3(); this.v2 = new THREE.Vector2();
@@ -163,7 +163,24 @@ export class Scene {
     if (this.blend !== this.blendTo) this.dirty = true;
   }
 
-  setFps(fps) { this.fps = fps === 30 ? 30 : 60; }
+  // How often to draw. A cap by the clock ("no sooner than 16.7 ms after the last frame") makes an uneven
+  // 48 frames a second of a 144 Hz screen and 37 of a 75 Hz one. So the cap counts the screen's own frames:
+  // every one of them up to 100 Hz, every second one of a 120 to 165 Hz screen, every third of a 240 Hz one
+  // (60 to 100 frames a second, evenly spaced); with the 30 setting, the nearest whole share to 30.
+  setFps(fps) { this.fps = fps === 30 ? 30 : 60; this.pace(); }
+  setRate(hz) { if (hz > 20 && hz < 1000) { this.hz = hz; this.pace(); } } // main.js measures the screen
+  pace() { this.every = Math.max(1, Math.round(this.hz / (this.fps === 30 ? 30 : 72))); }
+  // What draws the machine, as the browser names it ('' when it will not say), and whether that is the
+  // processor standing in for a graphics card.
+  gpu() {
+    if (this.gpuName === undefined) {
+      const gl = this.renderer.getContext();
+      let name = '';
+      try { const ext = gl.getExtension('WEBGL_debug_renderer_info'); name = String((ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || ''); } catch { name = ''; }
+      this.gpuName = name;
+    }
+    return { name: this.gpuName, software: /swiftshader|llvmpipe|softpipe|software|basic render/i.test(this.gpuName) };
+  }
 
   // Slow frames: no shadow, no fill light, one device pixel per page pixel, a third of the particles.
   setLite(on) {
@@ -224,19 +241,17 @@ export class Scene {
     if (changed) this.dirty = true;
   }
 
-  // Renders when something changed, at most `fps` times a second.
+  // Renders when something changed. main.js calls this once for every frame the screen offers; on a fast
+  // screen all but every `every`-th of them are passed over (see setFps).
   draw() {
-    if (this.frozen || !this.dirty) return;
-    const now = performance.now();
-    const every = 1000 / this.fps;
-    if (now < this.nextAt - 2 || now - this.lastAt < every - 2) return;
-    this.nextAt = Math.max(this.nextAt + every, now);
-    this.render(now);
+    this.ticks++;
+    if (this.frozen || !this.dirty || this.ticks - this.lastTick < this.every) return;
+    this.lastTick = this.ticks;
+    this.render();
   }
 
-  render(now = performance.now()) {
+  render() {
     const r = this.renderer;
-    this.lastAt = now;
     this.dirty = false;
     r.shadowMap.needsUpdate = !this.lite;
     this.fx.sparkMat.uniforms.uScale.value = r.getDrawingBufferSize(this.v2).y / (2 * Math.tan(this.camera.fov / 2 * D));

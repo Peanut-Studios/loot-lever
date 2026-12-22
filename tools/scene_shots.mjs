@@ -165,23 +165,31 @@ if (wanted('idle')) {
   const b = await run(p, () => window.demo.scene.stats().frames);
   console.log(`idle: the grab took ${((t1 - t0) / 1000).toFixed(1)} s and ${moved} frames; the scene drew ${a - moved} more frames and fell asleep ${settled.toFixed(1)} s after the last prize came to rest; then ${b - a} frames in 3 s`);
   if (calm < 4 || b !== a) fail(`the scene kept drawing at rest (${b - a} frames in 3 s)`);
-  // the frame cap: draw() asked as fast as possible may render only `fps` times a second (rendering itself is
-  // swapped for a counter here: without a GPU a real frame takes far longer than a sixtieth of a second)
+  // the frame cap: draw() is asked once for every frame of the screen and renders an even share of them
+  // (rendering itself is swapped for a counter here: without a GPU a real frame takes far too long)
   const cap = await run(p, () => {
     const s = window.demo.scene; const out = {};
     const real = s.render;
-    s.render = function fake(now) { this.lastAt = now; this.dirty = false; this.frames++; };
-    for (const fps of [60, 30]) {
-      s.setFps(fps);
-      const f0 = s.stats().frames; const t = performance.now(); let asked = 0;
-      while (performance.now() - t < 500) { s.dirty = true; s.draw(); asked++; }
-      out[fps] = { frames: s.stats().frames - f0, asked };
+    s.render = function fake() { this.dirty = false; this.frames++; };
+    for (const hz of [60, 75, 100, 120, 144, 165, 240]) {
+      for (const fps of [60, 30]) {
+        s.setRate(hz); s.setFps(fps);
+        const f0 = s.stats().frames; const gaps = new Set(); let lastDrawn = -1;
+        for (let i = 0; i < hz; i++) { s.dirty = true; const f = s.stats().frames; s.draw(); if (s.stats().frames !== f) { if (lastDrawn >= 0) gaps.add(i - lastDrawn); lastDrawn = i; } }
+        out[`${hz}/${fps}`] = { frames: s.stats().frames - f0, even: gaps.size === 1 };
+      }
     }
-    s.setFps(60); s.render = real;
+    s.setRate(60); s.setFps(60); s.render = real;
     return out;
   });
-  console.log(`frame cap: asked ${cap[60].asked} times in half a second, drew ${cap[60].frames} at 60 and ${cap[30].frames} at 30 frames a second`);
-  if (cap[60].frames > 32 || cap[30].frames > 17) fail('draw() rendered more often than the frame cap');
+  console.log(`frame cap (frames drawn in a second, screen rate/setting): ${Object.entries(cap).map(([k, v]) => `${k}: ${v.frames}`).join(', ')}`);
+  for (const [k, v] of Object.entries(cap)) {
+    const [hz, fps] = k.split('/').map(Number);
+    if (!v.even) fail(`${k}: the drawn frames are not evenly spaced`);
+    if (fps === 60 && (v.frames < 59 || v.frames > 101)) fail(`${k}: ${v.frames} frames a second (wanted 60 to 100)`);
+    if (fps === 30 && (v.frames < 24 || v.frames > 34)) fail(`${k}: ${v.frames} frames a second (wanted about 30)`);
+    if (v.frames > hz) fail(`${k}: more frames than the screen has`);
+  }
   await p.close();
 }
 
